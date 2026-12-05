@@ -215,7 +215,7 @@ More APIs
 | P3 — PQ signatures by default | A separate 21-node rehearsal verified ML-DSA-only HotStuff consensus, the ordinary ECDSA spending freeze, and historical synchronization. |
 | P4 — Retire legacy authentication for new activity | A separate 21-node rehearsal verified PQ node identities, peer authentication, and the legacy cutoff. Historical verification continues under each block's original rules. |
 
-The existing local chain has exercised P0 and P1. P2 through P4 were
+The existing local TEST chain has exercised P0 and P1. P2 through P4 were
 exercised on separate rehearsal networks. Production heights and migration
 windows require a release decision. FN-DSA is still pending.
 
