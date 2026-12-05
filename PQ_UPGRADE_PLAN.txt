@@ -8,10 +8,10 @@ Current status
   Test environment  All 21 nodes on the existing test chain passed Tx heights
                     390000 and 390020. Tx 390000 activated ML-DSA verification
                     and registered all 21 validator keys. Tx 390020 required
-                    BLS and ML-DSA certificates. Verification continued through
-                    390021. The local heights are in params/config.go.
-                    P2–P4 rehearsal candidates are commented in the same file.
-                    All 21 nodes have P4 identities and standby peer lists.
+                    BLS and ML-DSA certificates. The same chain exercised
+                    P2 at Tx 390154, P3 at Tx 390161, and P4 at Tx 390169.
+                    The local schedule is in params/config.go. All 21 nodes
+                    use the prepared PQ identities and peer lists.
   PQ implementation P-1 verification is complete. A network of 21 updated
                     nodes tested H2 and H3. A corrected build also reopened
                     the synchronized historical database and read its blocks.
@@ -212,7 +212,7 @@ P2  Native post-quantum transactions and balance migration
                    typed bytes. The wire encodes them as byte strings in the
                    block and peer RLP lists. Legacy RLP and ECDSA execution
                    stay available. Verified full sync with the fork scheduled.
-                   The activation height in MainnetChainConfig is unset.
+                   The local rehearsal activated this rule at Tx 390154.
                    See README.md for signing instructions.
   P2-X2  Verified  Regular ECDSA transfers and Commit 0x51 are allowed from
                    pqTxBlock until pqDefaultBlock. After the freeze,
@@ -224,9 +224,10 @@ P2  Native post-quantum transactions and balance migration
                    account once per account. The freeze requires PQ
                    consensus and an earlier commitment window. Production
                    freeze height and maturity are open. See README.md.
-  STARK  In review  Public keys and signatures from a real block are
-                   available for prototyping. Select a proof system that
-                   fits the signature field and finality budget.
+  STARK  Prototype verified  An offline recursive STARK proved all 20
+                   ML-DSA signatures from Tx 390020. The proof exceeded
+                   the signature field and finality budgets. See the
+                   measurements below. Consensus still uses signature lists.
 
 P3  Default to post-quantum signatures
 
@@ -245,8 +246,8 @@ P3  Default to post-quantum signatures
 
 P4  Retire classical signature paths for new blocks
 
-  P4     Verified  pqRetireLegacyBlock is a Tx height and is unset by
-                   default. Provision dedicated ML-DSA node identities
+  P4     Verified  pqRetireLegacyBlock is a Tx height. The isolated chain
+                   activated it at Tx 390169. Provision ML-DSA node identities
                    beforehand. Starting the cutover build requires TLS 1.3
                    with ML-KEM-768 and X25519 and mutual ML-DSA
                    authentication. Discovery exchanges signed endpoints
@@ -291,12 +292,9 @@ When the team supplies an activation height
   how they will continue operating or migrate before P4. See README.md for
   native PQ signing, migration evidence, and deadlines.
 
-  Local rehearsal candidates are P2 at 390060, P3 at 390090, and P4 at
-  390120. Reveal matures in five Tx blocks. The commented values are in
-  params/config.go. Confirm they exceed the current head before using them.
-  At the local P4 cutover, use each instance directory's static-nodes.pq.json
-  as its active static peer configuration. If static-nodes.json already
-  exists, identify the active path and backup location before applying it.
+  The isolated rehearsal scheduled P2 at 390154, P3 at 390161, and P4 at
+  390169. Reveal matures in five Tx blocks. Before the P4 restart, each
+  instance's validated static-nodes.pq.json was copied to static-nodes.json.
 
   The STARK fixture is the finalized certificate at Tx 390020. The committee
   has 21 members, the quorum threshold is 14, and this block has 20 signers.
@@ -311,9 +309,17 @@ When the team supplies an activation height
   limit is 131072 bytes. In 150 native verifications on this server, the
   median was 2610 μs and p95 was 3879 μs. RISC Zero's documentation describes
   a typical succinct STARK of about 200 kB, which exceeds the current limit.
-  Select a smaller proof for the prototype and measure proving time,
-  verification time, and proof size on the same input. A consensus STARK
-  verifier and activation height remain open.
+  A leanVM prototype used the same archived QC, the production ML-DSA-44
+  context for finalized blocks, and one signature per recursive leaf. It
+  produced a 267519-byte proof in 207.06 seconds. An independent verifier
+  process accepted the proof in a median of 6.94 ms with setup cached and
+  rejected corrupted contents and changed or reordered public inputs. The
+  proof exceeds the current header limit, and generation exceeds the current
+  180-second pacemaker timeout. Consensus verification and activation remain
+  open. Measurements and the proof are in
+  /tmp/cypher-stark-lab.OqObdC/cypher-qc-390020-leaf1/.
+  Gzip reduced the proof to 238286 bytes, which still exceeds the limit.
+  The pinned leanVM revision was 06e5c9cd6981103786f9d0a17324241b559a50d3.
   https://dev.risczero.com/api/3.0/recursion
 
   FN-DSA is in scope. NIST lists FIPS 206 as in development. Use the final
@@ -777,3 +783,24 @@ Change log
               The verifier rejected modified BLS or ML-DSA signatures
               and a missing ML-DSA component.
               Result /tmp/cypher-pq390020.b9RFkE/verified-boundary.json.
+  2026-12-05  Verified P2 through P4 on the existing isolated 21-node chain.
+              Before restart, stopped nodes held Tx 390150 or 390151.
+              Verified a stopped-chain snapshot at the newest head under
+              /root/cypher-chain-backup-pre390154.Xxdrwj. Set P2 to Tx 390154
+              and P3 to Tx 390161 with a five-block maturity period.
+              Native PQ transfer 0x50 finalized at 390154. Commit 0x51
+              finalized at 390155. The QC was dual-signed at 390160 and
+              ML-DSA-only at 390161. An ordinary ECDSA spend was rejected.
+              Reveal 0x52 transferred 250000000000000 base units from a
+              fresh test address at 390162 and charged the PQ destination.
+              Verified a stopped-chain snapshot under
+              /root/cypher-chain-backup-pre390169.yPYxKp. Verified all PQ
+              node identities and static peer lists, then enabled P4 at
+              Tx 390169 and restarted the same 21 PM2 jobs. A native PQ
+              transfer finalized at the boundary and its successor. At
+              390168 each node could replay ecrecover and BN256 calls.
+              At 390169 all four legacy precompile calls were rejected.
+              A new Reveal was also rejected after P4. All 21 nodes agreed
+              through Tx 390170 and could still read historical Tx 389344.
+              Verified 208 PQ links within the loopback-only namespace.
+              See /tmp/cypher-live-pq-390153.KNieWn/verified-live.json.

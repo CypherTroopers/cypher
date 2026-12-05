@@ -76,6 +76,10 @@ func TestSetupGenesisMainnetPQCompatibility(t *testing.T) {
 			mainnet.PQBlock = tt.next
 			mainnet.PQKeyRegistrationBlock = nil
 			mainnet.PQConsensusBlock = nil
+			mainnet.PQTxBlock = nil
+			mainnet.PQDefaultBlock = nil
+			mainnet.PQMigrationDelayBlocks = 0
+			mainnet.PQRetireLegacyBlock = nil
 			params.MainnetChainConfig = &mainnet
 			selected, _, err := SetupGenesisBlock(db, nil)
 			wantStored := tt.next

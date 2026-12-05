@@ -105,6 +105,7 @@ func TestPQForkOrder(t *testing.T) {
 				tt.pqHeights[0], tt.pqHeights[1], tt.pqHeights[2], tt.pqHeights[3]
 			config.KeyBlockValidationBlock = tt.keyBlock
 			config.PQKeyRegistrationBlock = tt.registry
+			config.PQRetireLegacyBlock = nil
 			if err := config.CheckConfigForkOrder(); (err != nil) != tt.wantInvalid {
 				t.Fatalf("CheckConfigForkOrder() = %v, want invalid=%t", err, tt.wantInvalid)
 			}
@@ -175,6 +176,10 @@ func TestPQKeyRegistrationForkSchedule(t *testing.T) {
 	previous := *MainnetChainConfig
 	previous.PQKeyRegistrationBlock = nil
 	previous.PQConsensusBlock = nil
+	previous.PQTxBlock = nil
+	previous.PQDefaultBlock = nil
+	previous.PQMigrationDelayBlocks = 0
+	previous.PQRetireLegacyBlock = nil
 	config := previous
 	config.PQKeyRegistrationBlock = big.NewInt(450000)
 	config.PQConsensusBlock = big.NewInt(450001)
@@ -196,6 +201,7 @@ func TestPQKeyRegistrationForkSchedule(t *testing.T) {
 func TestPQMigrationForkSchedule(t *testing.T) {
 	config := *MainnetChainConfig
 	config.PQConsensusBlock = nil
+	config.PQRetireLegacyBlock = nil
 	config.PQTxBlock = big.NewInt(450000)
 	config.PQDefaultBlock = big.NewInt(450010)
 	config.PQMigrationDelayBlocks = 5
@@ -238,9 +244,11 @@ func TestPQRetireLegacyFork(t *testing.T) {
 	if err := config.CheckConfigForkOrder(); err != nil {
 		t.Fatal(err)
 	}
+	unscheduled := config
+	unscheduled.PQRetireLegacyBlock = nil
 	if config.Rules(big.NewInt(450007)).IsPQRetireLegacy ||
 		!config.Rules(big.NewInt(450008)).IsPQRetireLegacy ||
-		MainnetChainConfig.IsPQRetireLegacy(big.NewInt(450008)) {
+		unscheduled.IsPQRetireLegacy(big.NewInt(450008)) {
 		t.Fatal("retirement did not respect its configured height")
 	}
 	changed := config

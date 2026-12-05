@@ -82,14 +82,11 @@ var (
 		PQKeyRegistrationBlock: big.NewInt(390000),
 		PQConsensusBlock:       big.NewInt(390020),
 
-		// Local rehearsal schedule. Confirm the current head before enabling each step.
-		// P2 opens native PQ transactions and the migration window.
-		// PQTxBlock: big.NewInt(390060),
-		// P3 requires PQ-only consensus and closes legacy spending and new commitments.
-		// PQDefaultBlock:         big.NewInt(390090),
-		// PQMigrationDelayBlocks: 5,
-		// P4 closes legacy verification for new activity. Prepare PQ peers before enabling it.
-		// PQRetireLegacyBlock: big.NewInt(390120),
+		// Local rehearsal schedule for the isolated Chain ID 16166 network.
+		PQTxBlock:              big.NewInt(390154),
+		PQDefaultBlock:         big.NewInt(390161),
+		PQMigrationDelayBlocks: 5,
+		PQRetireLegacyBlock:    big.NewInt(390169),
 
 		Ethash: new(EthashConfig)}
 
