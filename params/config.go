@@ -78,9 +78,9 @@ var (
 		PetersburgBlock:        big.NewInt(182530),
 		IstanbulBlock:          big.NewInt(182530),
 		MuirGlacierBlock:       big.NewInt(182530),
-		PQBlock:                big.NewInt(390000),
-		PQKeyRegistrationBlock: big.NewInt(390000),
-		PQConsensusBlock:       big.NewInt(390020),
+    //PQBlock:                big.NewInt(390000),
+    //PQKeyRegistrationBlock: big.NewInt(390000),
+    //PQConsensusBlock:       big.NewInt(390020),
 
 		// Local rehearsal schedule. Confirm the current head before enabling each step.
 		// P2 opens native PQ transactions and the migration window.
