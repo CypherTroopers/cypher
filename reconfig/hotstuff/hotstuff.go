@@ -1,12 +1,16 @@
 package hotstuff
 
 import (
+	"crypto/mldsa"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"bytes"
@@ -17,6 +21,7 @@ import (
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/crypto/bls"
 	"github.com/cypherium/cypher/log"
+	"github.com/cypherium/cypher/metrics"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/rlp"
 )
@@ -34,6 +39,8 @@ var (
 	ErrInvalidPreCommitQC     = fmt.Errorf("hotstuff preCommitQC invalid")
 	ErrInvalidCommitQC        = fmt.Errorf("hotstuff commitQC invalid")
 	ErrInvalidProposal        = fmt.Errorf("hotstuff proposal invalid")
+	ErrPrepareUnsigned        = errors.New("hotstuff prepare has no leader signature")
+	ErrPrepareBadLeader       = errors.New("hotstuff prepare leader authentication failed")
 	ErrInvalidPublicKey       = fmt.Errorf("invalid public key for bls deserialize")
 	ErrViewPhaseNotMatch      = fmt.Errorf("hotstuff view phase not match")
 	ErrViewOldPhase           = fmt.Errorf("hotstuff old phase ")
@@ -45,6 +52,28 @@ var (
 
 	ErrOldState    = fmt.Errorf("hotstuff view state too old")
 	ErrFutureState = fmt.Errorf("hotstuff view state of future")
+)
+
+var (
+	invalidHighQC        = metrics.NewRegisteredCounter("consensus/hotstuff/high_qc/invalid", nil)
+	invalidDecideQC      = metrics.NewRegisteredCounter("consensus/hotstuff/decide_qc/invalid", nil)
+	invalidVote          = metrics.NewRegisteredCounter("consensus/hotstuff/vote/invalid", nil)
+	invalidPrepareLeader = metrics.NewRegisteredCounter("consensus/hotstuff/prepare/invalid_leader", nil)
+	pqVotesSent          = metrics.NewRegisteredCounter("consensus/hotstuff/pq_vote/sent", nil)
+	pqVotesValid         = metrics.NewRegisteredCounter("consensus/hotstuff/pq_vote/valid", nil)
+	pqVotesInvalid       = metrics.NewRegisteredCounter("consensus/hotstuff/pq_vote/invalid", nil)
+)
+
+// StrictPrepare and CheckLeader are enabled by node operators after rollout.
+var (
+	StrictPrepare atomic.Bool
+	CheckLeader   atomic.Bool
+)
+
+const (
+	prepareSignatureV1 byte = 1
+	prepareSignaturePQ byte = 2
+	preparePQContext        = "CPH-HS-PREPARE-v2"
 )
 
 // retryableMessageError marks an error that should keep the message in the
@@ -213,6 +242,7 @@ type SignedState struct {
 	State []byte
 	Sign  []byte
 	Mask  []byte
+	PqQC  []byte
 }
 
 type HotStuffApplication interface {
@@ -239,6 +269,89 @@ type HotStuffApplication interface {
 	GetExtra() []byte // only for new-view procedure
 }
 
+const (
+	pqVoteVersion = 1
+	pqVoteMLDSA44 = 0x02
+
+	PQVoteKContext = "CPH-HS-K-v1"
+	PQVoteTContext = "CPH-HS-T-v1"
+)
+
+// PQVoteDomain identifies the chain and the key block committing the voting
+// committee. These values can also be recovered when verifying block history.
+type PQVoteDomain struct {
+	genesis         common.Hash
+	chainIDHash     common.Hash
+	signingKeyBlock common.Hash
+}
+
+func NewPQVoteDomain(genesis common.Hash, chainID *big.Int, signingKeyBlock common.Hash) PQVoteDomain {
+	var chain []byte
+	if chainID != nil {
+		chain = chainID.Bytes()
+	}
+	return PQVoteDomain{genesis, crypto.Keccak256Hash(chain), signingKeyBlock}
+}
+
+// Digest commits the transaction height and exact proposed state bytes. The
+// ML-DSA context distinguishes a key-state vote from a transaction-state vote.
+func (d PQVoteDomain) Digest(number uint64, state []byte) common.Hash {
+	var height [8]byte
+	binary.BigEndian.PutUint64(height[:], number)
+	stateHash := crypto.Keccak256Hash(state)
+	return crypto.Keccak256Hash([]byte("CPH-HS-VOTE-v1"), d.genesis[:], d.chainIDHash[:],
+		d.signingKeyBlock[:], height[:], stateHash[:])
+}
+
+// PQVoteCommittee resolves registered ML-DSA keys by serialized BLS identity
+// in the committee named by a view.
+type PQVoteCommittee struct {
+	Domain     PQVoteDomain
+	PublicKeys map[string][]byte
+	LeaderBLS  []byte
+}
+
+type pqConsensusApplication interface {
+	IsPQConsensus(height uint64) bool
+}
+
+type pqDefaultApplication interface {
+	IsPQDefault(height uint64) bool
+}
+
+type pqVoteApplication interface {
+	PQVoteCommittee(viewState []byte, txHeight uint64) *PQVoteCommittee
+}
+
+type PqVote struct {
+	Ver   uint32
+	Param uint32
+	KSig  []byte
+	TSig  []byte
+}
+
+func (vote *PqVote) bounded() bool {
+	return vote != nil && len(vote.KSig) <= mldsa.MLDSA44SignatureSize && len(vote.TSig) <= mldsa.MLDSA44SignatureSize
+}
+
+func (vote *PqVote) clone() *PqVote {
+	if !vote.bounded() {
+		return nil
+	}
+	return &PqVote{Ver: vote.Ver, Param: vote.Param, KSig: common.CopyBytes(vote.KSig), TSig: common.CopyBytes(vote.TSig)}
+}
+
+func (vote *PqVote) hash() common.Hash {
+	if !vote.bounded() {
+		return common.Hash{}
+	}
+	var prefix [12]byte
+	binary.BigEndian.PutUint32(prefix[0:4], vote.Ver)
+	binary.BigEndian.PutUint32(prefix[4:8], vote.Param)
+	binary.BigEndian.PutUint32(prefix[8:12], uint32(len(vote.KSig)))
+	return crypto.Keccak256Hash(prefix[:], vote.KSig, vote.TSig)
+}
+
 type VoteInfo struct {
 	Index      int // index in the group public keys
 	PubKey     *bls.PublicKey
@@ -246,12 +359,19 @@ type VoteInfo struct {
 	TSign      bls.Sign
 	ValidKSign bool
 	ValidTSign bool
+	pqVote     *PqVote // populated only after verification against the registered key
+}
+
+type indexedPQVote struct {
+	index int
+	vote  *PqVote
 }
 
 type QC struct {
-	kSign *bls.Sign
-	tSign *bls.Sign
-	mask  []byte
+	kSign   *bls.Sign
+	tSign   *bls.Sign
+	mask    []byte
+	pqVotes []indexedPQVote // verified PQ votes, ordered by BLS signer index
 }
 
 type HotstuffMessage struct {
@@ -271,6 +391,21 @@ type HotstuffMessage struct {
 	DataF []byte
 
 	ReceivedAt time.Time
+
+	// LeaderSig is protobuf field 13 and must follow the legacy fields.
+	LeaderSig []byte
+	// PqVote is protobuf field 14. A nil vote is omitted from the wire.
+	PqVote *PqVote
+	// PqQC is protobuf field 15. Prepare carries the NewView QC, and
+	// Decide carries the transaction-state QC.
+	PqQC *[]byte
+}
+
+func (m *HotstuffMessage) pqCertificate() []byte {
+	if m.PqQC == nil {
+		return nil
+	}
+	return *m.PqQC
 }
 
 type View struct {
@@ -292,6 +427,7 @@ type View struct {
 	leaderMsg         map[uint64]*HotstuffMessage // record messages from leader to replica: MsgPrepare, MsgPreCommit, MsgCommit, MsgDecide
 
 	groupPublicKey []*bls.PublicKey
+	pqCommittee    *PQVoteCommittee
 	threshold      int
 	cmLen          int
 
@@ -310,6 +446,7 @@ type finalizedRecoveryView struct {
 	currentState   []byte
 	groupPublicKey []*bls.PublicKey
 	memberIDs      []string
+	pqCommittee    *PQVoteCommittee // set for PQ-only views
 	prepare        *HotstuffMessage
 	decide         *HotstuffMessage
 	cachedAt       time.Time
@@ -328,6 +465,7 @@ type HotstuffProtocolManager struct {
 	mu               sync.Mutex
 	secretKey        *bls.SecretKey
 	publicKey        *bls.PublicKey
+	pqSigningKey     *mldsa.PrivateKey
 	views            map[common.Hash]*View
 	leaderView       *View
 	app              HotStuffApplication
@@ -363,6 +501,15 @@ func (hsm *HotstuffProtocolManager) UpdateKeyPair(sec *bls.SecretKey) {
 	hsm.publicKey = sec.GetPublicKey()
 }
 
+// SetPQSigningKey swaps the optional validator signing key under the same
+// lock that guards message handling.
+func (hsm *HotstuffProtocolManager) SetPQSigningKey(key *mldsa.PrivateKey) {
+	hsm.mu.Lock()
+	defer hsm.mu.Unlock()
+
+	hsm.pqSigningKey = key
+}
+
 func (v *View) lookupReplica(pubKey *bls.PublicKey) int {
 	for i, p := range v.groupPublicKey {
 		if p.IsEqual(pubKey) {
@@ -381,17 +528,23 @@ func (v *View) lookupReplica(pubKey *bls.PublicKey) int {
 	return -1
 }
 
-func (v *View) msgToVoteInfo(m *HotstuffMessage) (error, *VoteInfo) {
-	var qrum VoteInfo
-	qrum.PubKey = bls.GetPublicKey(m.PubKey)
-	if qrum.PubKey == nil {
+func (v *View) memberVote(m *HotstuffMessage) (error, *VoteInfo) {
+	public := bls.GetPublicKey(m.PubKey)
+	if public == nil {
 		return ErrInvalidPublicKey, nil
 	}
-	/*
-		if err := qrum.PubKey.Deserialize(m.PubKey); err != nil {
-			return err, nil
-		}
-	*/
+	index := v.lookupReplica(public)
+	if index == -1 {
+		return ErrInvalidReplica, nil
+	}
+	return nil, &VoteInfo{PubKey: public, Index: index}
+}
+
+func (v *View) msgToVoteInfo(m *HotstuffMessage) (error, *VoteInfo) {
+	err, qrum := v.memberVote(m)
+	if err != nil {
+		return err, nil
+	}
 	if m.DataB != nil && len(m.DataB) > 0 {
 		if err := qrum.KSign.Deserialize(m.DataB); err != nil {
 			qrum.ValidKSign = false
@@ -412,13 +565,7 @@ func (v *View) msgToVoteInfo(m *HotstuffMessage) (error, *VoteInfo) {
 		return ErrInvalidVoteInfoMessage, nil
 	}
 
-	index := v.lookupReplica(qrum.PubKey)
-	if -1 == index {
-		return ErrInvalidReplica, nil
-	}
-	qrum.Index = index
-
-	return nil, &qrum
+	return nil, qrum
 }
 
 func (hsm *HotstuffProtocolManager) newMsg(code uint32, number uint64, viewId common.Hash, a []byte, b []byte, c []byte) *HotstuffMessage {
@@ -533,6 +680,10 @@ func (hsm *HotstuffProtocolManager) updateViewPublicKey(v *View) {
 	for _, p := range groupPublicKey {
 		v.groupPublicKey = append(v.groupPublicKey, p)
 	}
+	if hsm.requiresPQ(v.number) {
+		v.cmLen = len(v.groupPublicKey)
+		v.threshold = CalcThreshold(v.cmLen)
+	}
 }
 
 func (hsm *HotstuffProtocolManager) DumpView(v *View, asLeader bool) {
@@ -571,7 +722,7 @@ func (hsm *HotstuffProtocolManager) lockView(v *View) {
 	}
 }
 
-func (hsm *HotstuffProtocolManager) viewDone(v *View, kSign []byte, tSign []byte, mask []byte, e error) error {
+func (hsm *HotstuffProtocolManager) viewDone(v *View, tSign, mask, pqQC []byte, e error) error {
 	if e != nil {
 		log.Warn("view finished with error", "error", e, "ViewId", v.hash)
 		if appErr := hsm.app.OnViewDone(nil); appErr != nil {
@@ -586,6 +737,7 @@ func (hsm *HotstuffProtocolManager) viewDone(v *View, kSign []byte, tSign []byte
 			State: v.proposedTState,
 			Sign:  tSign,
 			Mask:  mask,
+			PqQC:  pqQC,
 		}
 	}
 
@@ -632,8 +784,17 @@ func (hsm *HotstuffProtocolManager) NewView() error {
 		hsm.views[v.hash] = v
 	}
 
-	sig := hsm.SignHash(v.currentState)
+	var sig []byte
+	if !hsm.pqOnly(v.number) {
+		sig = hsm.SignHash(v.currentState)
+	}
 	msg := hsm.newMsg(MsgNewView, v.number, v.hash, v.currentState, sig, extra)
+	if hsm.requiresPQ(v.number) {
+		msg.PqVote = hsm.signPQNewView(v, msg.PubKey)
+		if hsm.pqOnly(v.number) && msg.PqVote == nil {
+			return ErrInvalidPQVote
+		}
+	}
 
 	log.Debug("New View", "leader", v.leaderId, "ViewID", common.HexString(v.hash[:]))
 	err := hsm.app.Write(v.leaderId, msg)
@@ -657,6 +818,11 @@ func (hsm *HotstuffProtocolManager) aggregateQC(v *View, phase string, qrum []*V
 	}
 
 	mask := make([]byte, size)
+	// The same voters must contribute to both parts of the bounded certificate.
+	if hsm.requiresPQ(v.number) && len(qrum) > maxDualQCSigners {
+		qrum = qrum[:maxDualQCSigners]
+	}
+	var pqVotes []indexedPQVote
 	for i, q := range qrum {
 		if i == 0 {
 			if q.ValidKSign {
@@ -684,11 +850,13 @@ func (hsm *HotstuffProtocolManager) aggregateQC(v *View, phase string, qrum []*V
 			}
 		}
 		mask[q.Index>>3] |= 1 << uint64(q.Index%8)
+		if q.pqVote != nil {
+			pqVotes = append(pqVotes, indexedPQVote{index: q.Index, vote: q.pqVote})
+		}
 	}
+	sort.Slice(pqVotes, func(i, j int) bool { return pqVotes[i].index < pqVotes[j].index })
 
-	v.qc[phase] = &QC{
-		mask: mask,
-	}
+	v.qc[phase] = &QC{mask: mask, pqVotes: pqVotes}
 
 	if hasKSign {
 		v.qc[phase].kSign = &kSign
@@ -723,12 +891,21 @@ func (hsm *HotstuffProtocolManager) validateNewViewVote(v *View, msg *HotstuffMe
 		return nil, ErrViewIdNotMatch
 	}
 
-	err, vote := v.msgToVoteInfo(msg)
+	var err error
+	var vote *VoteInfo
+	if hsm.pqOnly(v.number) {
+		err, vote = v.memberVote(msg)
+		if err == nil && (len(msg.DataB) != 0 || !bytes.Equal(vote.PubKey.Serialize(), msg.PubKey)) {
+			return nil, ErrInvalidPQVote
+		}
+	} else {
+		err, vote = v.msgToVoteInfo(msg)
+		if err == nil && (!vote.ValidKSign || !vote.KSign.VerifyHash(vote.PubKey, crypto.Keccak256(msg.DataA))) {
+			return nil, ErrQCVerification
+		}
+	}
 	if err != nil {
 		return nil, err
-	}
-	if !vote.ValidKSign || !vote.KSign.VerifyHash(vote.PubKey, crypto.Keccak256(msg.DataA)) {
-		return nil, ErrQCVerification
 	}
 	if memberID := hsm.app.ReplicaID(vote.PubKey); memberID == "" || memberID != msg.Id {
 		return nil, ErrInvalidReplica
@@ -809,6 +986,13 @@ func (hsm *HotstuffProtocolManager) cacheFinalizedView(v *View, decideMsg *Hotst
 		return false
 	}
 
+	var committee *PQVoteCommittee
+	if hsm.pqOnly(v.number) {
+		committee = hsm.pqCommitteeForView(v)
+		if committee == nil {
+			return false
+		}
+	}
 	hsm.pruneFinalizedViews(v.number)
 	if len(hsm.finalizedViews) >= maxFinalizedRecoveryViews {
 		hsm.evictOldestFinalizedView()
@@ -819,6 +1003,7 @@ func (hsm *HotstuffProtocolManager) cacheFinalizedView(v *View, decideMsg *Hotst
 		currentState:   common.CopyBytes(v.currentState),
 		groupPublicKey: publicKeys,
 		memberIDs:      memberIDs,
+		pqCommittee:    committee,
 		prepare:        cloneHotstuffMessage(prepareMsg),
 		decide:         cloneHotstuffMessage(decideMsg),
 		cachedAt:       time.Now(),
@@ -848,6 +1033,14 @@ func validateFinalizedNewView(viewID common.Hash, cached *finalizedRecoveryView,
 	if memberIndex < 0 || memberIndex >= len(cached.memberIDs) || cached.memberIDs[memberIndex] != msg.Id {
 		return ErrInvalidReplica
 	}
+	if cached.pqCommittee != nil {
+		view := View{number: cached.number, currentState: cached.currentState}
+		if len(msg.DataB) != 0 || !bytes.Equal(publicKey.Serialize(), msg.PubKey) ||
+			!verifyPQNewView(&view, msg.PqVote, cached.pqCommittee, msg.PubKey) {
+			return ErrInvalidPQVote
+		}
+		return nil
+	}
 	var signature bls.Sign
 	if err := signature.Deserialize(msg.DataB); err != nil {
 		return ErrInvalidVoteInfoMessage
@@ -869,6 +1062,7 @@ func (hsm *HotstuffProtocolManager) recoverLateReplica(msg *HotstuffMessage) (bo
 		return false, nil
 	}
 	if err := validateFinalizedNewView(msg.ViewId, cached, msg); err != nil {
+		invalidVote.Inc(1)
 		return true, err
 	}
 	if last := cached.lastReplay[msg.Id]; !last.IsZero() && time.Since(last) < pendingRetryInterval {
@@ -910,6 +1104,9 @@ func (hsm *HotstuffProtocolManager) handleNewViewMsg(msg *HotstuffMessage) error
 		return err
 	}
 
+	if !hsm.matchesActiveHeight(msg.Number) {
+		return ErrViewIdNotMatch
+	}
 	v, exist := hsm.views[msg.ViewId]
 	if !exist {
 		v = hsm.createView(true, PhasePrepare, hsm.app.Self(), msg.DataA, msg.Number)
@@ -921,21 +1118,30 @@ func (hsm *HotstuffProtocolManager) handleNewViewMsg(msg *HotstuffMessage) error
 		hsm.views[v.hash] = v
 	}
 
-	// OnNewView may already have succeeded while Propose or the Prepare
-	// broadcast failed. In that case retry the staged proposal instead of
-	// collecting or proposing a different value.
-	if v.phaseAsLeader == PhaseTryPropose {
-		hsm.leaderView = v
-		return hsm.TryPropose()
-	}
-
 	hsm.updateViewPublicKey(v)
 	qrum, err := hsm.validateNewViewVote(v, msg)
 	if err != nil {
+		invalidVote.Inc(1)
 		log.Debug("New view message failed authentication", "error", err)
 		return err
 	}
 
+	requirePQ := hsm.requiresPQ(v.number)
+	if requirePQ && (hsm.pqOnly(v.number) || v.phaseAsLeader == PhasePrepare) {
+		committee := hsm.pqCommitteeForView(v)
+		if committee == nil || hsm.publicKey == nil || !bytes.Equal(committee.LeaderBLS, hsm.publicKey.Serialize()) ||
+			!verifyPQNewView(v, msg.PqVote, committee, qrum.PubKey.Serialize()) {
+			return ErrInvalidPQVote
+		}
+		qrum.pqVote = msg.PqVote.clone()
+	}
+
+	// Once the vote is authenticated, recovery and retries can replay an
+	// existing proposal without counting another vote.
+	if v.phaseAsLeader == PhaseTryPropose {
+		hsm.leaderView = v
+		return hsm.TryPropose()
+	}
 	if v.phaseAsLeader != PhasePrepare {
 		// this happens when leader receives more new-view messages than (2f + 1) threshold
 		// the leader should write the Prepare message to these late replica too
@@ -964,9 +1170,9 @@ func (hsm *HotstuffProtocolManager) handleNewViewMsg(msg *HotstuffMessage) error
 		}
 	}
 
-	threshold := v.threshold + 1
-	if threshold > len(v.groupPublicKey) {
-		threshold = len(v.groupPublicKey)
+	threshold := v.threshold
+	if !requirePQ && threshold < len(v.groupPublicKey) {
+		threshold++
 	}
 
 	if len(v.highVoteInfo) < threshold {
@@ -1017,14 +1223,33 @@ func (hsm *HotstuffProtocolManager) TryPropose() error {
 		return err
 	}
 
+	requirePQ := hsm.requiresPQ(v.number)
+	// Key blocks are carried in the transaction block's KeyInfo.
+	if requirePQ && (len(kProposal) != 0 || len(tProposal) == 0) {
+		return ErrInvalidProposal
+	}
 	if err := hsm.aggregateQC(v, "high", v.highVoteInfo); err != nil {
 		log.Debug("aggregate high voteInfo failed")
 		return err
 	}
 
-	msg := hsm.newMsg(MsgPrepare, v.number, v.hash, kProposal, tProposal, v.qc["high"].kSign.Serialize())
+	var highBLS []byte
+	if !hsm.pqOnly(v.number) {
+		if v.qc["high"].kSign == nil {
+			return ErrInvalidHighQC
+		}
+		highBLS = v.qc["high"].kSign.Serialize()
+	}
+	msg := hsm.newMsg(MsgPrepare, v.number, v.hash, kProposal, tProposal, highBLS)
 	msg.DataD = make([]byte, len(v.qc["high"].mask))
 	copy(msg.DataD, v.qc["high"].mask)
+	if requirePQ {
+		pqQC := v.qc["high"].encodePQQC(true)
+		if pqQC == nil {
+			return ErrInvalidPQQC
+		}
+		msg.PqQC = &pqQC
+	}
 
 	msg.DataE = make([]byte, len(v.currentState))
 	copy(msg.DataE, v.currentState)
@@ -1034,6 +1259,9 @@ func (hsm *HotstuffProtocolManager) TryPropose() error {
 		copy(msg.DataF, extra)
 	}
 
+	if err := hsm.signPrepareLeader(v, msg); err != nil {
+		return err
+	}
 	v.leaderMsg[MsgPrepare] = msg
 
 	if kProposal != nil && len(kProposal) > 0 {
@@ -1066,6 +1294,9 @@ func (hsm *HotstuffProtocolManager) broadcastPrepare(v *View, msg *HotstuffMessa
 }
 
 func VerifySignature(bSign []byte, bMask []byte, data []byte, groupPublicKey []*bls.PublicKey, threshold int) bool {
+	if len(bSign) == 0 || len(bMask) == 0 {
+		return false
+	}
 	var sign bls.Sign
 	if err := sign.Deserialize(bSign); err != nil {
 		return false
@@ -1085,11 +1316,17 @@ loop:
 			}
 
 			if bMask[i]&(1<<uint(bit)) != 0 {
+				member := groupPublicKey[ii+bit]
+				if member == nil {
+					return false
+				}
 				if isFirst {
-					pub.Deserialize(groupPublicKey[ii+bit].Serialize())
+					if err := pub.Deserialize(member.Serialize()); err != nil {
+						return false
+					}
 					isFirst = false
 				} else {
-					pub.Add(groupPublicKey[ii+bit])
+					pub.Add(member)
 				}
 
 				signer += 1
@@ -1105,7 +1342,9 @@ loop:
 		log.Debug("Data     ", "is ", hex.EncodeToString(data))
 
 		for i, p := range groupPublicKey {
-			log.Debug("Public Key", "index", i, "key", hex.EncodeToString(p.Serialize()))
+			if p != nil {
+				log.Debug("Public Key", "index", i, "key", hex.EncodeToString(p.Serialize()))
+			}
 		}
 
 		log.Debug("Dump failed signature end =================>>")
@@ -1157,7 +1396,244 @@ loop:
 	return exception
 }
 
-// for replica
+// prepareDigest binds routing and proposal fields to the leader signature.
+// The high-QC signature and signer mask (DataC and DataD) are verified separately.
+func prepareDigest(m *HotstuffMessage) []byte {
+	const domain = "CPH-HS-PREPARE-v1"
+	data := make([]byte, 0, len(domain)+4+8+32+4+len(m.Id)+4*32)
+	data = append(data, domain...)
+	data = binary.BigEndian.AppendUint32(data, m.Code)
+	data = binary.BigEndian.AppendUint64(data, m.Number)
+	data = append(data, m.ViewId[:]...)
+	data = binary.BigEndian.AppendUint32(data, uint32(len(m.Id)))
+	data = append(data, m.Id...)
+	for _, field := range [][]byte{m.DataA, m.DataB, m.DataE, m.DataF} {
+		hash := crypto.Keccak256Hash(field)
+		data = append(data, hash[:]...)
+	}
+	return crypto.Keccak256(data)
+}
+
+func (hsm *HotstuffProtocolManager) signPrepareLeader(v *View, m *HotstuffMessage) error {
+	if hsm.pqOnly(v.number) {
+		key, committee := hsm.registeredPQSigner(v, m.PubKey)
+		if key == nil || !bytes.Equal(committee.LeaderBLS, m.PubKey) {
+			return ErrPrepareBadLeader
+		}
+		digest := committee.Domain.Digest(v.number, prepareDigest(m))
+		sig, err := key.SignDeterministic(digest[:], &mldsa.Options{Context: preparePQContext})
+		if err != nil {
+			return err
+		}
+		m.LeaderSig = append([]byte{prepareSignaturePQ}, sig...)
+		return nil
+	}
+	if hsm.secretKey == nil {
+		return ErrInvalidPublicKey
+	}
+	sig := hsm.secretKey.SignHash(prepareDigest(m))
+	if sig == nil {
+		return ErrPrepareBadLeader
+	}
+	m.LeaderSig = append([]byte{prepareSignatureV1}, sig.Serialize()...)
+	return nil
+}
+
+func (hsm *HotstuffProtocolManager) verifyPrepareLeader(m *HotstuffMessage) error {
+	if hsm.pqOnly(m.Number) {
+		if len(m.LeaderSig) == 0 {
+			return ErrPrepareUnsigned
+		}
+		if len(m.LeaderSig) != 1+mldsa.MLDSA44SignatureSize || m.LeaderSig[0] != prepareSignaturePQ {
+			return ErrPrepareBadLeader
+		}
+		view := hsm.views[m.ViewId]
+		if view == nil || view.number != m.Number || !bytes.Equal(view.currentState, m.DataE) {
+			view = &View{number: m.Number, currentState: m.DataE}
+		}
+		committee := hsm.pqCommitteeForView(view)
+		if committee == nil || !bytes.Equal(committee.LeaderBLS, m.PubKey) {
+			return ErrPrepareBadLeader
+		}
+		identity := bls.GetPublicKey(m.PubKey)
+		if identity == nil || m.Id == "" || hsm.app.ReplicaID(identity) != m.Id {
+			return ErrPrepareBadLeader
+		}
+		pub, err := mldsa.NewPublicKey(mldsa.MLDSA44(), committee.PublicKeys[string(m.PubKey)])
+		digest := committee.Domain.Digest(m.Number, prepareDigest(m))
+		if err != nil || mldsa.Verify(pub, digest[:], m.LeaderSig[1:], &mldsa.Options{Context: preparePQContext}) != nil {
+			return ErrPrepareBadLeader
+		}
+	} else if len(m.LeaderSig) == 0 {
+		if StrictPrepare.Load() || hsm.requiresPQ(m.Number) {
+			return ErrPrepareUnsigned
+		}
+		log.Debug("accepted unsigned legacy Prepare", "id", m.Id)
+	} else {
+		if len(m.LeaderSig) < 2 || m.LeaderSig[0] != prepareSignatureV1 || m.Id == "" || len(m.PubKey) == 0 {
+			return ErrPrepareBadLeader
+		}
+		pub := bls.GetPublicKey(m.PubKey)
+		if pub == nil || !bytes.Equal(pub.Serialize(), m.PubKey) || hsm.app.ReplicaID(pub) != m.Id {
+			return ErrPrepareBadLeader
+		}
+		var sig bls.Sign
+		serialized := m.LeaderSig[1:]
+		if err := sig.Deserialize(serialized); err != nil || !bytes.Equal(sig.Serialize(), serialized) || !sig.VerifyHash(pub, prepareDigest(m)) {
+			return ErrPrepareBadLeader
+		}
+	}
+	if CheckLeader.Load() {
+		_, leader, _ := hsm.app.CurrentState()
+		if leader == "" || m.Id != leader {
+			return ErrPrepareBadLeader
+		}
+	}
+	return nil
+}
+
+func (hsm *HotstuffProtocolManager) requiresPQ(number uint64) bool {
+	app, ok := hsm.app.(pqConsensusApplication)
+	return ok && app.IsPQConsensus(number)
+}
+
+func (hsm *HotstuffProtocolManager) pqOnly(number uint64) bool {
+	app, ok := hsm.app.(pqDefaultApplication)
+	return ok && app.IsPQDefault(number)
+}
+
+func (hsm *HotstuffProtocolManager) verifyViewQC(v *View, blsSig, pqQC, mask, state []byte, context string) bool {
+	committee := hsm.pqCommitteeForView(v)
+	if hsm.pqOnly(v.number) {
+		return len(blsSig) == 0 && VerifyPQOnlyQC(pqQC, mask, state, v.groupPublicKey, committee, v.number, context)
+	}
+	return VerifyDualQC(blsSig, pqQC, mask, state, v.groupPublicKey, committee, v.number, context)
+}
+
+func (hsm *HotstuffProtocolManager) matchesActiveHeight(number uint64) bool {
+	current := hsm.app.CurrentN()
+	return number == current || (!hsm.requiresPQ(number) && !hsm.requiresPQ(current))
+}
+
+func (hsm *HotstuffProtocolManager) pqCommitteeForView(v *View) *PQVoteCommittee {
+	if v.pqCommittee == nil {
+		if app, ok := hsm.app.(pqVoteApplication); ok {
+			v.pqCommittee = app.PQVoteCommittee(v.currentState, v.number)
+		}
+	}
+	return v.pqCommittee
+}
+
+func (hsm *HotstuffProtocolManager) registeredPQSigner(v *View, blsPublic []byte) (*mldsa.PrivateKey, *PQVoteCommittee) {
+	key := hsm.pqSigningKey
+	committee := hsm.pqCommitteeForView(v)
+	if key == nil || committee == nil {
+		return nil, nil
+	}
+	public := key.PublicKey()
+	if public.Parameters() != mldsa.MLDSA44() || !bytes.Equal(committee.PublicKeys[string(blsPublic)], public.Bytes()) {
+		return nil, nil
+	}
+	return key, committee
+}
+
+func (hsm *HotstuffProtocolManager) signPQNewView(v *View, blsPublic []byte) *PqVote {
+	key, committee := hsm.registeredPQSigner(v, blsPublic)
+	if key == nil {
+		return nil
+	}
+	digest := committee.Domain.Digest(v.number, v.currentState)
+	sig, err := key.SignDeterministic(digest[:], &mldsa.Options{Context: PQVoteViewContext})
+	if err != nil {
+		log.Warn("Could not sign PQ NewView vote", "height", v.number, "err", err)
+		return nil
+	}
+	return &PqVote{Ver: pqVoteVersion, Param: pqVoteMLDSA44, KSig: sig}
+}
+
+func verifyPQNewView(v *View, vote *PqVote, committee *PQVoteCommittee, blsPublic []byte) bool {
+	if committee == nil || vote == nil || vote.Ver != pqVoteVersion || vote.Param != pqVoteMLDSA44 ||
+		len(vote.KSig) != mldsa.MLDSA44SignatureSize || len(vote.TSig) != 0 {
+		return false
+	}
+	public, err := mldsa.NewPublicKey(mldsa.MLDSA44(), committee.PublicKeys[string(blsPublic)])
+	digest := committee.Domain.Digest(v.number, v.currentState)
+	return err == nil && mldsa.Verify(public, digest[:], vote.KSig, &mldsa.Options{Context: PQVoteViewContext}) == nil
+}
+
+func (hsm *HotstuffProtocolManager) signPQVote(v *View, blsPublic []byte) *PqVote {
+	key, committee := hsm.registeredPQSigner(v, blsPublic)
+	if key == nil || (!v.hasKState() && !v.hasTState()) {
+		return nil
+	}
+	vote := &PqVote{Ver: pqVoteVersion, Param: pqVoteMLDSA44}
+	if v.hasKState() {
+		digest := committee.Domain.Digest(v.number, v.proposedKState)
+		sig, err := key.SignDeterministic(digest[:], &mldsa.Options{Context: PQVoteKContext})
+		if err != nil {
+			log.Warn("Could not sign PQ key-state vote", "height", v.number, "err", err)
+			return nil
+		}
+		vote.KSig = sig
+	}
+	if v.hasTState() {
+		digest := committee.Domain.Digest(v.number, v.proposedTState)
+		sig, err := key.SignDeterministic(digest[:], &mldsa.Options{Context: PQVoteTContext})
+		if err != nil {
+			log.Warn("Could not sign PQ transaction-state vote", "height", v.number, "err", err)
+			return nil
+		}
+		vote.TSig = sig
+	}
+	return vote
+}
+
+func (hsm *HotstuffProtocolManager) recordPQVote(v *View, message *HotstuffMessage, signer *VoteInfo) {
+	if message.PqVote == nil {
+		return
+	}
+	committee := hsm.pqCommitteeForView(v)
+	if message.Number != v.number || committee == nil || !verifyPQVote(v, message.PqVote, committee, signer.PubKey.Serialize()) {
+		pqVotesInvalid.Inc(1)
+		log.Warn("Ignored invalid PQ prepare vote", "height", v.number, "viewID", v.hash, "signer", signer.Index)
+		return
+	}
+	signer.pqVote = message.PqVote.clone()
+	pqVotesValid.Inc(1)
+}
+
+func verifyPQVote(v *View, vote *PqVote, committee *PQVoteCommittee, blsPublic []byte) bool {
+	if !vote.bounded() || vote.Ver != pqVoteVersion || vote.Param != pqVoteMLDSA44 ||
+		(!v.hasKState() && !v.hasTState()) ||
+		len(vote.KSig) != pqSignatureSize(v.hasKState()) || len(vote.TSig) != pqSignatureSize(v.hasTState()) {
+		return false
+	}
+	publicKey, err := mldsa.NewPublicKey(mldsa.MLDSA44(), committee.PublicKeys[string(blsPublic)])
+	if err != nil {
+		return false
+	}
+	if v.hasKState() {
+		digest := committee.Domain.Digest(v.number, v.proposedKState)
+		if mldsa.Verify(publicKey, digest[:], vote.KSig, &mldsa.Options{Context: PQVoteKContext}) != nil {
+			return false
+		}
+	}
+	if v.hasTState() {
+		digest := committee.Domain.Digest(v.number, v.proposedTState)
+		if mldsa.Verify(publicKey, digest[:], vote.TSig, &mldsa.Options{Context: PQVoteTContext}) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func pqSignatureSize(hasState bool) int {
+	if hasState {
+		return mldsa.MLDSA44SignatureSize
+	}
+	return 0
+}
+
 func (hsm *HotstuffProtocolManager) handlePrepareMsg(m *HotstuffMessage) error {
 	if len(m.DataE) == 0 {
 		return ErrInvalidProposal
@@ -1167,6 +1643,15 @@ func (hsm *HotstuffProtocolManager) handlePrepareMsg(m *HotstuffMessage) error {
 			log.Debug("handlePrepareMsg waits for local chain", "viewId", m.ViewId, "error", err)
 			return retryMessage(err)
 		}
+		return err
+	}
+	if !hsm.matchesActiveHeight(m.Number) {
+		return ErrViewIdNotMatch
+	}
+	// CheckView must run first so a Prepare for a not-yet-synced committee can
+	// be retried after the local chain catches up.
+	if err := hsm.verifyPrepareLeader(m); err != nil {
+		invalidPrepareLeader.Inc(1)
 		return err
 	}
 
@@ -1195,9 +1680,23 @@ func (hsm *HotstuffProtocolManager) handlePrepareMsg(m *HotstuffMessage) error {
 		extra = m.DataF
 	}
 
-	// verify highQC in the prepare msg
-	if !VerifySignature(m.DataC, m.DataD, m.DataE, v.groupPublicKey, v.threshold) {
+	requirePQ := hsm.requiresPQ(v.number) || hsm.requiresPQ(m.Number)
+	if requirePQ {
+		if m.Number != v.number || len(m.DataA) != 0 || len(m.DataB) == 0 {
+			return ErrInvalidProposal
+		}
+		hsm.updateViewPublicKey(v)
+		committee := hsm.pqCommitteeForView(v)
+		if committee == nil || !bytes.Equal(m.PubKey, committee.LeaderBLS) {
+			return ErrPrepareBadLeader
+		}
+		if !hsm.verifyViewQC(v, m.DataC, m.pqCertificate(), m.DataD, m.DataE, PQVoteViewContext) {
+			invalidHighQC.Inc(1)
+			return ErrInvalidHighQC
+		}
+	} else if !VerifySignature(m.DataC, m.DataD, m.DataE, v.groupPublicKey, v.threshold) {
 		log.Debug("handlePrepareMsg failed to verify highQC", "viewId", m.ViewId)
+		invalidHighQC.Inc(1)
 		return ErrInvalidHighQC
 	}
 
@@ -1218,22 +1717,36 @@ func (hsm *HotstuffProtocolManager) handlePrepareMsg(m *HotstuffMessage) error {
 		v.proposedKState = make([]byte, len(m.DataA))
 		copy(v.proposedKState, m.DataA)
 
-		kSign = hsm.SignHash(v.proposedKState)
+		if !hsm.pqOnly(v.number) {
+			kSign = hsm.SignHash(v.proposedKState)
+		}
 	}
 
 	if m.DataB != nil && len(m.DataB) > 0 {
 		v.proposedTState = make([]byte, len(m.DataB))
 		copy(v.proposedTState, m.DataB)
 
-		tSign = hsm.SignHash(v.proposedTState)
+		if !hsm.pqOnly(v.number) {
+			tSign = hsm.SignHash(v.proposedTState)
+		}
 	}
 
 	msg := hsm.newMsg(MsgVotePrepare, v.number, v.hash, nil, kSign, tSign)
+	msg.PqVote = hsm.signPQVote(v, msg.PubKey)
 
+	// A member without the registered key can still follow a valid Decide.
+	if requirePQ && msg.PqVote == nil {
+		hsm.lockView(v)
+		v.phaseAsReplica = PhaseDecide
+		return nil
+	}
 	log.Debug("handlePrepareMsg send VotePrepare msg", "viewID", v.hash)
 	if err := hsm.app.Write(m.Id, msg); err != nil {
 		log.Warn("handlePrepareMsg failed to send VotePrepare msg", "viewID", v.hash, "error", err)
 		return retryMessage(err)
+	}
+	if msg.PqVote != nil {
+		pqVotesSent.Inc(1)
 	}
 	hsm.lockView(v)
 	v.phaseAsReplica = PhaseDecide
@@ -1263,25 +1776,10 @@ func (hsm *HotstuffProtocolManager) handlePrepareVoteMsg(m *HotstuffMessage) err
 		return ErrMissingView
 	}
 
-	err, qrum := v.msgToVoteInfo(m)
+	qrum, err := hsm.validatePrepareVote(v, m)
 	if err != nil {
-		log.Debug("handlePrepareVoteMsg failed to convert msg to voteInfo", "error", err)
+		invalidVote.Inc(1)
 		return err
-	}
-
-	if v.hasKState() {
-		if !qrum.ValidKSign || !qrum.KSign.VerifyHash(qrum.PubKey, crypto.Keccak256(v.proposedKState)) {
-			log.Debug("handlePrepareVoteMsg failed to verify k-state signature", "viewId", m.ViewId)
-			return ErrQCVerification
-		}
-	}
-
-	if v.hasTState() {
-		if !qrum.ValidTSign || !qrum.TSign.VerifyHash(qrum.PubKey, crypto.Keccak256(v.proposedTState)) {
-			log.Debug("handlePrepareVoteMsg failed to verify t-state signature", "viewId", m.ViewId)
-			hsm.DumpView(v, true)
-			return ErrQCVerification
-		}
 	}
 	if decideMsg, ok := v.leaderMsg[MsgDecide]; ok {
 		if v.phaseAsLeader != PhaseFinal {
@@ -1306,23 +1804,15 @@ func (hsm *HotstuffProtocolManager) handlePrepareVoteMsg(m *HotstuffMessage) err
 
 		return ErrViewPhaseNotMatch
 	}
-	pubKey := bls.GetPublicKey(m.PubKey)
-	if pubKey == nil {
-		log.Warn("prepare-vote message has invalid public key", "from", m.Id, "viewId", m.ViewId, "pubKey", hex.EncodeToString(m.PubKey))
-		return nil
-	}
-	/*
-		var pubKey bls.PublicKey
-		if err := pubKey.Deserialize(m.PubKey); err != nil {
-			log.Warn("prepare-vote message has invalid public key", "from", m.Id, "viewId", m.ViewId, "pubKey", hex.EncodeToString(m.PubKey))
+	for _, previous := range v.prepareVoteInfo {
+		if previous.PubKey.IsEqual(qrum.PubKey) {
+			if previous.pqVote == nil {
+				previous.pqVote = qrum.pqVote
+			}
+			log.Warn("discard dup prepare-vote message", "from", m.Id, "viewId", m.ViewId)
 			return nil
 		}
-	*/
-	if hsm.lookupVoteInfo(pubKey, v.prepareVoteInfo) {
-		log.Warn("discard dup prepare-vote message", "from", m.Id, "viewId", m.ViewId)
-		return nil
 	}
-
 	v.prepareVoteInfo = append(v.prepareVoteInfo, qrum)
 	if len(v.prepareVoteInfo) < v.threshold {
 		log.Debug("handlePrepareVoteMsg need more voteInfo", "number", v.number, "threshold", v.threshold, "current", len(v.prepareVoteInfo))
@@ -1345,15 +1835,53 @@ func (hsm *HotstuffProtocolManager) handlePrepareVoteMsg(m *HotstuffMessage) err
 		}
 		return nil
 	}
-	v.waitingMoreVoteInfo = false
+	return hsm.finishPrepareVotes(v)
+}
+
+func (hsm *HotstuffProtocolManager) validatePrepareVote(v *View, m *HotstuffMessage) (*VoteInfo, error) {
+	var err error
+	var vote *VoteInfo
+	if hsm.pqOnly(v.number) {
+		err, vote = v.memberVote(m)
+		if err == nil && (len(m.DataB) != 0 || len(m.DataC) != 0 || !bytes.Equal(vote.PubKey.Serialize(), m.PubKey)) {
+			return nil, ErrInvalidPQVote
+		}
+	} else {
+		err, vote = v.msgToVoteInfo(m)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !hsm.pqOnly(v.number) {
+		if v.hasKState() && (!vote.ValidKSign || !vote.KSign.VerifyHash(vote.PubKey, crypto.Keccak256(v.proposedKState))) {
+			return nil, ErrQCVerification
+		}
+		if v.hasTState() && (!vote.ValidTSign || !vote.TSign.VerifyHash(vote.PubKey, crypto.Keccak256(v.proposedTState))) {
+			return nil, ErrQCVerification
+		}
+	}
+	hsm.recordPQVote(v, m, vote)
+	if (hsm.requiresPQ(v.number) || hsm.requiresPQ(m.Number)) &&
+		(len(m.DataB) != 0 || vote.pqVote == nil || hsm.app.ReplicaID(vote.PubKey) != m.Id) {
+		return nil, ErrInvalidPQVote
+	}
+	return vote, nil
+}
+
+func (hsm *HotstuffProtocolManager) finishPrepareVotes(v *View) error {
 	if err := hsm.aggregateQC(v, "prepare", v.prepareVoteInfo); err != nil {
-		log.Debug("aggregate prepare voteInfo failed")
 		return err
 	}
-
 	msg := hsm.createSignatureMsg(v, MsgDecide, "prepare")
+	if hsm.requiresPQ(v.number) {
+		pqQC := v.qc["prepare"].encodePQQC(false)
+		if pqQC == nil {
+			return ErrInvalidPQQC
+		}
+		msg.PqQC = &pqQC
+	}
+	v.waitingMoreVoteInfo = false
 	v.leaderMsg[MsgDecide] = msg
-
 	return hsm.broadcastDecide(v, msg)
 }
 
@@ -1375,6 +1903,9 @@ func (hsm *HotstuffProtocolManager) broadcastDecide(v *View, msg *HotstuffMessag
 
 // for replica
 func (hsm *HotstuffProtocolManager) handleDecideMsg(m *HotstuffMessage) error {
+	if hsm.requiresPQ(m.Number) && pqQCCount(m.pqCertificate()) == 0 {
+		return ErrInvalidPQQC
+	}
 	v, exist := hsm.views[m.ViewId]
 	if !exist {
 		log.Debug("handleDecideMsg waits for matching Prepare", "viewId", m.ViewId)
@@ -1391,20 +1922,27 @@ func (hsm *HotstuffProtocolManager) handleDecideMsg(m *HotstuffMessage) error {
 		return ErrViewOldPhase
 	}
 
-	if v.hasTState() {
-		if !VerifySignature(m.DataB, m.DataC, v.proposedTState, v.groupPublicKey, v.threshold) {
-			log.Debug("handleDecideMsg failed to verify aggregated t-state signature", "viewId", m.ViewId)
-			hsm.DumpView(v, false)
-			return ErrInvalidPrepareQC
+	var pqQC []byte
+	requirePQ := hsm.requiresPQ(v.number) || hsm.requiresPQ(m.Number)
+	if requirePQ {
+		if m.Number != v.number || !v.hasTState() || v.hasKState() || len(m.DataA) != 0 ||
+			!hsm.verifyViewQC(v, m.DataB, m.pqCertificate(), m.DataC, v.proposedTState, PQVoteTContext) {
+			invalidDecideQC.Inc(1)
+			return ErrInvalidPQQC
 		}
+		pqQC = m.pqCertificate()
+	} else if v.hasTState() && !VerifySignature(m.DataB, m.DataC, v.proposedTState, v.groupPublicKey, v.threshold) {
+		invalidDecideQC.Inc(1)
+		return ErrInvalidPrepareQC
 	}
 
 	log.Debug("handleDecideMsg view done", "viewId", m.ViewId)
 
-	// execute the command
-	if err := hsm.viewDone(v, m.DataA, m.DataB, m.DataC, nil); err != nil {
-		// Applying a valid Decide is idempotent. Keep it pending on every
-		// application error so a stopped or catching-up node can retry it.
+	if err := hsm.viewDone(v, m.DataB, m.DataC, pqQC, nil); err != nil {
+		if requirePQ && (errors.Is(err, types.ErrInvalidSignature) || errors.Is(err, ErrInvalidPQQC)) {
+			return err
+		}
+		// A stopped or catching-up node can retry a valid Decide.
 		return retryMessage(err)
 	}
 	v.phaseAsReplica = PhaseFinal
@@ -1463,6 +2001,13 @@ func cloneHotstuffMessage(m *HotstuffMessage) *HotstuffMessage {
 	clone.DataD = common.CopyBytes(m.DataD)
 	clone.DataE = common.CopyBytes(m.DataE)
 	clone.DataF = common.CopyBytes(m.DataF)
+	clone.LeaderSig = common.CopyBytes(m.LeaderSig)
+	clone.PqVote = m.PqVote.clone()
+	clone.PqQC = nil
+	if pqQC := m.pqCertificate(); len(pqQC) != 0 && len(pqQC) <= maxPQQCSize {
+		certificate := common.CopyBytes(pqQC)
+		clone.PqQC = &certificate
+	}
 	return &clone
 }
 
@@ -1471,21 +2016,27 @@ func pendingMessageKey(m *HotstuffMessage) (common.Hash, error) {
 	// identity: before Prepare arrives a Decide cannot be fully verified, and
 	// an invalid earlier payload must not occupy the legitimate Decide's slot.
 	identity := struct {
-		Code   uint32
-		Number uint64
-		ViewId common.Hash
-		Id     string
-		PubKey []byte
-		DataA  []byte
-		DataB  []byte
-		DataC  []byte
-		DataD  []byte
-		DataE  []byte
-		DataF  []byte
+		Code       uint32
+		Number     uint64
+		ViewId     common.Hash
+		Id         string
+		PubKey     []byte
+		DataA      []byte
+		DataB      []byte
+		DataC      []byte
+		DataD      []byte
+		DataE      []byte
+		DataF      []byte
+		LeaderSig  []byte
+		PqVoteHash common.Hash
+		PqQCHash   common.Hash
 	}{
 		Code: m.Code, Number: m.Number, ViewId: m.ViewId, Id: m.Id, PubKey: m.PubKey,
 		DataA: m.DataA, DataB: m.DataB, DataC: m.DataC,
-		DataD: m.DataD, DataE: m.DataE, DataF: m.DataF,
+		DataD: m.DataD, DataE: m.DataE, DataF: m.DataF, LeaderSig: m.LeaderSig, PqVoteHash: m.PqVote.hash(),
+	}
+	if pqQC := m.pqCertificate(); len(pqQC) != 0 && len(pqQC) <= maxPQQCSize {
+		identity.PqQCHash = crypto.Keccak256Hash(pqQC)
 	}
 	bs, err := rlp.EncodeToBytes(&identity)
 	if err != nil {
@@ -1554,7 +2105,7 @@ func (hsm *HotstuffProtocolManager) validPendingMessage(m *HotstuffMessage) bool
 	if m.Code == MsgTryPropose {
 		return true
 	}
-	if m.Code > MsgDecide || m.Id == "" || m.ViewId == (common.Hash{}) {
+	if m.Code > MsgDecide || m.Id == "" || m.ViewId == (common.Hash{}) || len(m.pqCertificate()) > maxPQQCSize {
 		return false
 	}
 	if m.Code == MsgNewView {
@@ -1562,14 +2113,20 @@ func (hsm *HotstuffProtocolManager) validPendingMessage(m *HotstuffMessage) bool
 			return validateFinalizedNewView(m.ViewId, cached, m) == nil
 		}
 	}
+	if hsm.requiresPQ(m.Number) && (m.Code == MsgPrepare || m.Code == MsgDecide) && pqQCCount(m.pqCertificate()) == 0 {
+		return false
+	}
+	pqOnly := hsm.pqOnly(m.Number)
 	switch m.Code {
 	case MsgNewView:
-		if len(m.DataA) == 0 || len(m.DataB) == 0 ||
+		if len(m.DataA) == 0 || (pqOnly == (len(m.DataB) != 0)) ||
+			(pqOnly && (!m.PqVote.bounded() || len(m.PqVote.KSig) != mldsa.MLDSA44SignatureSize)) ||
 			m.ViewId != crypto.Keccak256Hash([]byte(hsm.app.Self()), m.DataA) {
 			return false
 		}
 	case MsgPrepare:
-		if len(m.DataE) == 0 || len(m.DataC) == 0 || len(m.DataD) == 0 ||
+		if len(m.DataE) == 0 || (pqOnly == (len(m.DataC) != 0)) || len(m.DataD) == 0 ||
+			(pqOnly && (len(m.LeaderSig) != 1+mldsa.MLDSA44SignatureSize || m.LeaderSig[0] != prepareSignaturePQ)) ||
 			m.ViewId != crypto.Keccak256Hash([]byte(m.Id), m.DataE) {
 			return false
 		}
@@ -1578,6 +2135,9 @@ func (hsm *HotstuffProtocolManager) validPendingMessage(m *HotstuffMessage) bool
 			return false
 		}
 	case MsgDecide:
+		if pqOnly && (len(m.DataA) != 0 || len(m.DataB) != 0 || len(m.DataC) == 0) {
+			return false
+		}
 		if v := hsm.views[m.ViewId]; v != nil && v.leaderId != "" && v.leaderId != m.Id {
 			return false
 		}
@@ -1591,6 +2151,26 @@ func (hsm *HotstuffProtocolManager) validPendingMessage(m *HotstuffMessage) bool
 		sender = pendingPublicKey(m.PubKey, group)
 		if sender == nil {
 			return false
+		}
+	}
+
+	if pqOnly {
+		switch m.Code {
+		case MsgNewView:
+			view := &View{number: m.Number, currentState: m.DataA}
+			committee := hsm.pqCommitteeForView(view)
+			// A future state's committee may be unavailable until sync.
+			return committee == nil || verifyPQNewView(view, m.PqVote, committee, m.PubKey)
+		case MsgPrepare:
+			view := &View{number: m.Number, currentState: m.DataE}
+			return hsm.pqCommitteeForView(view) == nil || hsm.verifyPrepareLeader(m) == nil
+		case MsgVotePrepare:
+			vote, err := hsm.validatePrepareVote(hsm.views[m.ViewId], m)
+			return err == nil && vote.pqVote != nil
+		case MsgDecide:
+			view := hsm.views[m.ViewId]
+			return view == nil || !view.hasTState() ||
+				(view.number == m.Number && hsm.verifyViewQC(view, m.DataB, m.pqCertificate(), m.DataC, view.proposedTState, PQVoteTContext))
 		}
 	}
 
@@ -1835,17 +2415,8 @@ func (hsm *HotstuffProtocolManager) handleTimerMsg(curN uint64) error {
 		}
 
 		log.Debug("@@@handleTimerMsg", "curN", curN, "number", v.number, "elapsed(s)", elapsed)
-		if err := hsm.aggregateQC(v, "prepare", v.prepareVoteInfo); err != nil {
-			log.Debug("aggregate prepare voteInfo failed")
-			continue
-		}
-
-		log.Debug("handleTimerMsg handlePrepareVoteMsg broadcast Decide msg", "number", v.number)
-		v.waitingMoreVoteInfo = false
-		msg := hsm.createSignatureMsg(v, MsgDecide, "prepare")
-		v.leaderMsg[MsgDecide] = msg
-		if err := hsm.broadcastDecide(v, msg); err != nil {
-			continue
+		if err := hsm.finishPrepareVotes(v); err != nil {
+			log.Debug("Could not finish Prepare votes", "number", v.number, "error", err)
 		}
 	}
 

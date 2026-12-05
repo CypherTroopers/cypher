@@ -18,6 +18,7 @@ package types
 
 import (
 	"container/heap"
+	"encoding/json"
 	"errors"
 	"io"
 	"math/big"
@@ -41,6 +42,7 @@ var (
 
 type Transaction struct {
 	data txdata    // Consensus contents of a transaction
+	pq   *pqTxData // Additional fields of a native ML-DSA transaction
 	time time.Time // Time first seen locally (spam avoidance)
 
 	// caches
@@ -114,12 +116,32 @@ func newTransaction(nonce uint64, to *common.Address, amount *big.Int, gasLimit 
 
 // ChainId returns which chain id this transaction was signed for (if at all)
 func (tx *Transaction) ChainId() *big.Int {
+	if tx.IsPQ() {
+		return new(big.Int).Set(tx.pq.chainID)
+	}
 	return deriveChainId(tx.data.V)
 }
 
 // Protected returns whether the transaction is protected from replay protection.
 func (tx *Transaction) Protected() bool {
-	return isProtectedV(tx.data.V)
+	return tx.IsPQ() || isProtectedV(tx.data.V)
+}
+
+func (tx *Transaction) Type() uint8 {
+	if tx.IsPQ() {
+		return tx.pq.typ
+	}
+	return LegacyTxType
+}
+
+func (tx *Transaction) IsPQ() bool { return tx.pq != nil }
+
+// PQSignatureFields returns copies of the ML-DSA public key and signature.
+func (tx *Transaction) PQSignatureFields() (paramID uint8, publicKey, signature []byte) {
+	if tx.IsPQ() {
+		return PQTxMLDSA44, common.CopyBytes(tx.pq.public[:]), common.CopyBytes(tx.pq.sig[:])
+	}
+	return 0, nil, nil
 }
 
 func isProtectedV(V *big.Int) bool {
@@ -133,22 +155,69 @@ func isProtectedV(V *big.Int) bool {
 
 // EncodeRLP implements rlp.Encoder
 func (tx *Transaction) EncodeRLP(w io.Writer) error {
+	if tx.IsPQ() {
+		encoded, err := tx.MarshalBinary()
+		if err != nil {
+			return err
+		}
+		return rlp.Encode(w, encoded)
+	}
 	return rlp.Encode(w, &tx.data)
 }
 
 // DecodeRLP implements rlp.Decoder
 func (tx *Transaction) DecodeRLP(s *rlp.Stream) error {
-	_, size, _ := s.Kind()
-	err := s.Decode(&tx.data)
-	if err == nil {
-		tx.size.Store(common.StorageSize(rlp.ListSize(size)))
-		tx.time = time.Now()
+	kind, size, err := s.Kind()
+	if err != nil {
+		return err
 	}
-	return err
+	if kind == rlp.List {
+		var data txdata
+		if err := s.Decode(&data); err != nil {
+			return err
+		}
+		*tx = Transaction{data: data, time: time.Now()}
+	} else {
+		encoded, err := s.Bytes()
+		if err != nil {
+			return err
+		}
+		if err := tx.decodePQBinary(encoded); err != nil {
+			return err
+		}
+	}
+	// Supported typed envelopes always contain more than one byte. String
+	// and list prefixes have the same encoded length for these payloads.
+	tx.size.Store(common.StorageSize(rlp.ListSize(size)))
+	return nil
+}
+
+// MarshalBinary returns the raw transaction used by RPC and the trie. Typed
+// transactions start with the type byte. Legacy transactions are RLP lists.
+func (tx *Transaction) MarshalBinary() ([]byte, error) {
+	if !tx.IsPQ() {
+		return rlp.EncodeToBytes(&tx.data)
+	}
+	payload := tx.pqPayload()
+	return encodeTypedPayload(tx.Type(), &payload)
+}
+
+// UnmarshalBinary decodes a raw transaction with no enclosing RLP wrapper.
+func (tx *Transaction) UnmarshalBinary(input []byte) error {
+	if len(input) == 0 {
+		return io.ErrUnexpectedEOF
+	}
+	if input[0] >= 0xc0 {
+		return rlp.DecodeBytes(input, tx)
+	}
+	return tx.decodePQBinary(input)
 }
 
 // MarshalJSON encodes the web3 RPC transaction format.
 func (tx *Transaction) MarshalJSON() ([]byte, error) {
+	if tx.IsPQ() {
+		return json.Marshal(tx.pqJSON())
+	}
 	hash := tx.Hash()
 	data := tx.data
 	data.Hash = &hash
@@ -157,6 +226,22 @@ func (tx *Transaction) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON decodes the web3 RPC transaction format.
 func (tx *Transaction) UnmarshalJSON(input []byte) error {
+	var envelope struct {
+		Type hexutil.Uint64 `json:"type"`
+	}
+	if err := json.Unmarshal(input, &envelope); err != nil {
+		return err
+	}
+	if envelope.Type <= 0x7f && isPQTxType(uint8(envelope.Type)) {
+		var payload pqTxJSON
+		if err := json.Unmarshal(input, &payload); err != nil {
+			return err
+		}
+		return tx.decodePQJSON(payload)
+	}
+	if envelope.Type != hexutil.Uint64(LegacyTxType) {
+		return ErrTxTypeNotSupported
+	}
 	var dec txdata
 	if err := dec.UnmarshalJSON(input); err != nil {
 		return err
@@ -181,8 +266,13 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 	return nil
 }
 
-func (tx *Transaction) Data() []byte       { return common.CopyBytes(tx.data.Payload) }
-func (tx *Transaction) V() *big.Int        { return tx.data.V }
+func (tx *Transaction) Data() []byte { return common.CopyBytes(tx.data.Payload) }
+func (tx *Transaction) V() *big.Int {
+	if tx.IsPQ() {
+		return nil
+	}
+	return tx.data.V
+}
 func (tx *Transaction) Gas() uint64        { return tx.data.GasLimit }
 func (tx *Transaction) GasPrice() *big.Int { return new(big.Int).Set(tx.data.Price) }
 func (tx *Transaction) GasPriceCmp(other *Transaction) int {
@@ -205,13 +295,19 @@ func (tx *Transaction) To() *common.Address {
 	return &to
 }
 
-// Hash hashes the RLP encoding of tx.
+// Hash hashes the canonical binary encoding of tx.
 // It uniquely identifies the transaction.
 func (tx *Transaction) Hash() common.Hash {
 	if hash := tx.hash.Load(); hash != nil {
 		return hash.(common.Hash)
 	}
-	v := rlpHash(tx)
+	var v common.Hash
+	if tx.IsPQ() {
+		payload := tx.pqPayload()
+		v = prefixedRLPHash(tx.Type(), &payload)
+	} else {
+		v = rlpHash(tx)
+	}
 	tx.hash.Store(v)
 	return v
 }
@@ -223,7 +319,7 @@ func (tx *Transaction) Size() common.StorageSize {
 		return size.(common.StorageSize)
 	}
 	c := writeCounter(0)
-	rlp.Encode(&c, &tx.data)
+	rlp.Encode(&c, tx)
 	tx.size.Store(common.StorageSize(c))
 	return common.StorageSize(c)
 }
@@ -242,6 +338,12 @@ func (tx *Transaction) AsMessage(s Signer) (Message, error) {
 		amount:     tx.data.Amount,
 		data:       tx.data.Payload,
 		checkNonce: true,
+		txType:     tx.Type(),
+	}
+	if tx.IsPQ() {
+		// Keep the signed transaction immutable even if a caller edits the
+		// execution message after the transaction's caches have been filled.
+		msg.to, msg.amount, msg.data = tx.To(), tx.Value(), tx.Data()
 	}
 
 	var err error
@@ -252,6 +354,9 @@ func (tx *Transaction) AsMessage(s Signer) (Message, error) {
 // WithSignature returns a new transaction with the given signature.
 // This signature needs to be in the [R || S || V] format where V is 0 or 1.
 func (tx *Transaction) WithSignature(signer Signer, sig []byte) (*Transaction, error) {
+	if tx.IsPQ() {
+		return nil, ErrTxTypeNotSupported
+	}
 	r, s, v, err := signer.SignatureValues(tx, sig)
 	if err != nil {
 		return nil, err
@@ -274,8 +379,14 @@ func (tx *Transaction) Cost() *big.Int {
 // RawSignatureValues returns the V, R, S signature values of the transaction.
 // The return values should not be modified by the caller.
 func (tx *Transaction) RawSignatureValues() (v, r, s *big.Int) {
+	if tx.IsPQ() {
+		return nil, nil, nil
+	}
 	return tx.data.V, tx.data.R, tx.data.S
 }
+
+// IntrinsicGasOverhead returns the additional gas required by the typed envelope.
+func (tx *Transaction) IntrinsicGasOverhead() uint64 { return pqTransactionOverhead(tx.Type()) }
 
 // Transactions is a Transaction slice type for basic sorting.
 type Transactions []*Transaction
@@ -286,9 +397,9 @@ func (s Transactions) Len() int { return len(s) }
 // Swap swaps the i'th and the j'th element in s.
 func (s Transactions) Swap(i, j int) { s[i], s[j] = s[j], s[i] }
 
-// GetRlp implements Rlpable and returns the i'th element of s in rlp.
+// GetRlp returns the transaction trie value, without wrapping typed payloads.
 func (s Transactions) GetRlp(i int) []byte {
-	enc, _ := rlp.EncodeToBytes(s[i])
+	enc, _ := s[i].MarshalBinary()
 	return enc
 }
 
@@ -351,9 +462,10 @@ func (s *TxByPriceAndTime) Pop() interface{} {
 // transactions in a profit-maximizing sorted order, while supporting removing
 // entire batches of transactions for non-executable accounts.
 type TransactionsByPriceAndNonce struct {
-	txs    map[common.Address]Transactions // Per account nonce-sorted list of transactions
-	heads  TxByPriceAndTime                // Next transaction for each unique account (price heap)
-	signer Signer                          // Signer for the set of transactions
+	txs         map[common.Address]Transactions // Per account nonce-sorted list of transactions
+	heads       TxByPriceAndTime                // Next transaction for each unique account (price heap)
+	config      *params.ChainConfig
+	blockNumber *big.Int
 }
 
 // NewTransactionsByPriceAndNonce creates a transaction set that can retrieve
@@ -362,11 +474,14 @@ type TransactionsByPriceAndNonce struct {
 // Note, the input map is reowned so the caller should not interact any more with
 // if after providing it to the constructor.
 func NewTransactionsByPriceAndNonce(config *params.ChainConfig, blockNumber *big.Int, txs map[common.Address]Transactions) *TransactionsByPriceAndNonce {
-	var signer Signer
 	// Initialize a price and received time based heap with the head transactions
 	heads := make(TxByPriceAndTime, 0, len(txs))
 	for from, accTxs := range txs {
-		signer = MakeSignerAutoJudgement(config, blockNumber, accTxs[0].V())
+		if len(accTxs) == 0 {
+			delete(txs, from)
+			continue
+		}
+		signer := MakeSignerForTransaction(config, blockNumber, accTxs[0])
 		// Ensure the sender address is from the signer
 		acc, err := Sender(signer, accTxs[0])
 		if err == nil {
@@ -383,9 +498,7 @@ func NewTransactionsByPriceAndNonce(config *params.ChainConfig, blockNumber *big
 
 	// Assemble and return the transaction set
 	return &TransactionsByPriceAndNonce{
-		txs:    txs,
-		heads:  heads,
-		signer: signer,
+		txs: txs, heads: heads, config: config, blockNumber: blockNumber,
 	}
 }
 
@@ -399,7 +512,8 @@ func (t *TransactionsByPriceAndNonce) Peek() *Transaction {
 
 // Shift replaces the current best head with the next one from the same account.
 func (t *TransactionsByPriceAndNonce) Shift() {
-	acc, _ := Sender(t.signer, t.heads[0])
+	head := t.heads[0]
+	acc, _ := Sender(MakeSignerForTransaction(t.config, t.blockNumber, head), head)
 	if txs, ok := t.txs[acc]; ok && len(txs) > 0 {
 		t.heads[0], t.txs[acc] = txs[0], txs[1:]
 		heap.Fix(&t.heads, 0)
@@ -427,6 +541,7 @@ type Message struct {
 	gasPrice   *big.Int
 	data       []byte
 	checkNonce bool
+	txType     uint8
 }
 
 func NewMessage(from common.Address, to *common.Address, nonce uint64, amount *big.Int, gasLimit uint64, gasPrice *big.Int, data []byte, checkNonce bool) Message {
@@ -450,3 +565,9 @@ func (m Message) Gas() uint64          { return m.gasLimit }
 func (m Message) Nonce() uint64        { return m.nonce }
 func (m Message) Data() []byte         { return m.data }
 func (m Message) CheckNonce() bool     { return m.checkNonce }
+func (m Message) Type() uint8          { return m.txType }
+
+// IntrinsicGasOverhead is the fee for authentication fields outside calldata.
+func (m Message) IntrinsicGasOverhead() uint64 {
+	return pqTransactionOverhead(m.txType)
+}

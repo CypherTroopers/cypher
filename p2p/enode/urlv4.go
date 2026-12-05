@@ -54,8 +54,8 @@ func MustParseV4(rawurl string) *Node {
 //
 // For incomplete nodes, the designator must look like one of these
 //
-//    enode://<hex node id>
-//    <hex node id>
+//	enode://<hex node id>
+//	<hex node id>
 //
 // For complete nodes, the node ID is encoded in the username portion
 // of the URL, separated from the host by an @ sign. The hostname can
@@ -68,7 +68,7 @@ func MustParseV4(rawurl string) *Node {
 // a node with IP address 10.3.58.6, TCP listening port 30303
 // and UDP discovery port 30301.
 //
-//    enode://<hex node id>@10.3.58.6:30303?discport=30301
+//	enode://<hex node id>@10.3.58.6:30303?discport=30301
 func ParseV4(rawurl string) (*Node, error) {
 	if m := incompleteNodeURL.FindStringSubmatch(rawurl); m != nil {
 		id, err := parsePubkey(m[1])
@@ -78,6 +78,44 @@ func ParseV4(rawurl string) (*Node, error) {
 		return NewV4(id, nil, 0, 0), nil
 	}
 	return parseComplete(rawurl)
+}
+
+// NewPQEndpoint represents a dial address with a pinned ML-DSA identity.
+// The transport authenticates the identity before admitting the peer.
+func NewPQEndpoint(id ID, ip net.IP, port int) *Node {
+	var record enr.Record
+	if ip != nil {
+		record.Set(enr.IP(ip))
+	}
+	if port != 0 {
+		record.Set(enr.TCP(port))
+	}
+	node := SignNull(&record, id)
+	node.pq = true
+	return node
+}
+
+func (n *Node) IsPQEndpoint() bool { return n.pq }
+
+func parsePQEndpoint(raw string) (*Node, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "pqenode" || u.User == nil ||
+		u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("invalid PQ node endpoint")
+	}
+	if _, password := u.User.Password(); password {
+		return nil, errors.New("invalid PQ node identity")
+	}
+	id, err := ParseID(u.User.Username())
+	if err != nil || id == (ID{}) {
+		return nil, errors.New("invalid PQ node identity")
+	}
+	ip := net.ParseIP(u.Hostname())
+	port, err := strconv.ParseUint(u.Port(), 10, 16)
+	if err != nil || port == 0 || ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
+		return nil, errors.New("invalid PQ node IP or port")
+	}
+	return NewPQEndpoint(id, ip, int(port)), nil
 }
 
 // NewV4 creates a node from discovery v4 node information. The record
@@ -167,6 +205,12 @@ func parsePubkey(in string) (*ecdsa.PublicKey, error) {
 }
 
 func (n *Node) URLv4() string {
+	if n.pq {
+		return (&url.URL{
+			Scheme: "pqenode", User: url.User(n.ID().String()),
+			Host: net.JoinHostPort(n.IP().String(), strconv.Itoa(n.TCP())),
+		}).String()
+	}
 	var (
 		scheme enr.ID
 		nodeid string

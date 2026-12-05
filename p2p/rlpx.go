@@ -23,6 +23,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/mlkem"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -30,6 +31,7 @@ import (
 	"hash"
 	"io"
 	"io/ioutil"
+	"math"
 	mrand "math/rand"
 	"net"
 	"sync"
@@ -38,6 +40,7 @@ import (
 	"github.com/cypherium/cypher/common/bitutil"
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/crypto/ecies"
+	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/metrics"
 	"github.com/cypherium/cypher/rlp"
 	"github.com/golang/snappy"
@@ -60,6 +63,11 @@ const (
 	encAuthMsgLen  = authMsgLen + eciesOverhead  // size of encrypted pre-EIP-8 initiator handshake
 	encAuthRespLen = authRespLen + eciesOverhead // size of encrypted pre-EIP-8 handshake reply
 
+	rlpxPQTag     = "cph-pq"
+	rlpxPQVersion = 1
+	rlpxPQKEM     = 1 // ML-KEM-768
+	rlpxPQDomain  = "CPH-RLPX-HYBRID-v1"
+
 	// total timeout for encryption handshake and protocol
 	// handshake in both directions.
 	handshakeTimeout = 5 * time.Second
@@ -74,18 +82,26 @@ const (
 // the allowed 24 bits (i.e. length >= 16MB).
 var errPlainMessageTooLarge = errors.New("message length >= 16MB")
 
+var (
+	errPQRequired         = errors.New("RLPx requires ML-KEM-768, peer did not negotiate it")
+	errInvalidPQExtension = errors.New("invalid RLPx PQ extension")
+)
+
 // rlpx is the transport protocol used by actual (non-test) connections.
 // It wraps the frame encoder with locks and read/write deadlines.
 type rlpx struct {
-	fd net.Conn
+	fd         net.Conn
+	pqRequired bool
+	pqHybrid   bool // set once after encryption negotiation, before peer admission
+	pqIdentity bool // both peers used ML-DSA identities
 
 	rmu, wmu sync.Mutex
 	rw       *rlpxFrameRW
 }
 
-func newRLPX(fd net.Conn) transport {
+func newRLPX(fd net.Conn, pqRequired bool) transport {
 	fd.SetDeadline(time.Now().Add(handshakeTimeout))
-	return &rlpx{fd: fd}
+	return &rlpx{fd: fd, pqRequired: pqRequired}
 }
 
 func (t *rlpx) ReadMsg() (Msg, error) {
@@ -128,7 +144,11 @@ func (t *rlpx) doProtoHandshake(our *protoHandshake) (their *protoHandshake, err
 	// as the error so it can be tracked elsewhere.
 	werr := make(chan error, 1)
 	go func() { werr <- Send(t.rw, handshakeMsg, our) }()
-	if their, err = readProtocolHandshake(t.rw); err != nil {
+	idSize := pubLen
+	if t.pqIdentity {
+		idSize = 32
+	}
+	if their, err = readProtocolHandshake(t.rw, idSize); err != nil {
 		<-werr // make sure the write terminates too
 		return nil, err
 	}
@@ -141,7 +161,7 @@ func (t *rlpx) doProtoHandshake(our *protoHandshake) (their *protoHandshake, err
 	return their, nil
 }
 
-func readProtocolHandshake(rw MsgReader) (*protoHandshake, error) {
+func readProtocolHandshake(rw MsgReader, idSize int) (*protoHandshake, error) {
 	msg, err := rw.ReadMsg()
 	if err != nil {
 		return nil, err
@@ -165,7 +185,7 @@ func readProtocolHandshake(rw MsgReader) (*protoHandshake, error) {
 	if err := msg.Decode(&hs); err != nil {
 		return nil, err
 	}
-	if len(hs.ID) != 64 || !bitutil.TestBytes(hs.ID) {
+	if len(hs.ID) != idSize || !bitutil.TestBytes(hs.ID) {
 		return nil, DiscInvalidIdentity
 	}
 	return &hs, nil
@@ -181,16 +201,29 @@ func (t *rlpx) doEncHandshake(prv *ecdsa.PrivateKey, dial *ecdsa.PublicKey) (*ec
 		err error
 	)
 	if dial == nil {
-		sec, err = receiverEncHandshake(t.fd, prv)
+		sec, err = receiverEncHandshake(t.fd, prv, t.pqRequired)
 	} else {
-		sec, err = initiatorEncHandshake(t.fd, prv, dial)
+		sec, err = initiatorEncHandshake(t.fd, prv, dial, t.pqRequired)
 	}
 	if err != nil {
+		rlpxFailedHandshakes.Inc(1)
+		if errors.Is(err, errPQRequired) {
+			rlpxRequiredRejected.Inc(1)
+		} else if errors.Is(err, errInvalidPQExtension) {
+			rlpxInvalidExtensions.Inc(1)
+		}
 		return nil, err
 	}
 	t.wmu.Lock()
 	t.rw = newRLPXFrameRW(t.fd, sec)
 	t.wmu.Unlock()
+	t.pqHybrid = sec.hybrid
+	if sec.hybrid {
+		rlpxHybridHandshakes.Inc(1)
+	} else {
+		rlpxLegacyHandshakes.Inc(1)
+	}
+	log.Trace("Negotiated RLPx encryption", "addr", t.fd.RemoteAddr(), "pq", sec.hybrid)
 	return sec.Remote.ExportECDSA(), nil
 }
 
@@ -201,6 +234,7 @@ type encHandshake struct {
 	initNonce, respNonce []byte            // nonce
 	randomPrivKey        *ecies.PrivateKey // ecdhe-random
 	remoteRandomPub      *ecies.PublicKey  // ecdhe-random-pubk
+	pqShared             []byte            // ephemeral ML-KEM shared secret
 }
 
 // secrets represents the connection secrets
@@ -210,6 +244,7 @@ type secrets struct {
 	AES, MAC              []byte
 	EgressMAC, IngressMAC hash.Hash
 	Token                 []byte
+	hybrid                bool
 }
 
 // RLPx v4 handshake auth (defined in EIP-8).
@@ -221,7 +256,7 @@ type authMsgV4 struct {
 	Nonce           [shaLen]byte
 	Version         uint
 
-	// Ignore additional fields (forward-compatibility)
+	// EIP-8 extensions, including the optional PQ offer.
 	Rest []rlp.RawValue `rlp:"tail"`
 }
 
@@ -231,8 +266,59 @@ type authRespV4 struct {
 	Nonce        [shaLen]byte
 	Version      uint
 
-	// Ignore additional fields (forward-compatibility)
+	// EIP-8 extensions, including the optional PQ response.
 	Rest []rlp.RawValue `rlp:"tail"`
+}
+
+// encodePQExtension encodes an ML-KEM offer or response as one EIP-8 tail item.
+func encodePQExtension(data []byte) (rlp.RawValue, error) {
+	return rlp.EncodeToBytes([]interface{}{rlpxPQTag, uint(rlpxPQVersion), uint(rlpxPQKEM), data})
+}
+
+// readPQExtension accepts at most one supported extension. Other extension
+// tags, versions and KEMs are ignored. A malformed supported item is an error,
+// so it cannot make a hybrid handshake silently fall back.
+func readPQExtension(tail []rlp.RawValue, size int) ([]byte, error) {
+	var data []byte
+	for _, raw := range tail {
+		list, _, err := rlp.SplitList(raw)
+		if err != nil {
+			continue
+		}
+		tag, fields, err := rlp.SplitString(list)
+		if err != nil || string(tag) != rlpxPQTag {
+			continue
+		}
+		stream := rlp.NewStream(bytes.NewReader(fields), uint64(len(fields)))
+		version, err := stream.Uint()
+		if err != nil {
+			return nil, fmt.Errorf("%w: version: %v", errInvalidPQExtension, err)
+		}
+		if version != rlpxPQVersion {
+			continue
+		}
+		kem, err := stream.Uint()
+		if err != nil {
+			return nil, fmt.Errorf("%w: KEM: %v", errInvalidPQExtension, err)
+		}
+		if kem != rlpxPQKEM {
+			continue
+		}
+		if data != nil {
+			return nil, fmt.Errorf("%w: duplicate", errInvalidPQExtension)
+		}
+		data, err = stream.Bytes()
+		if err != nil {
+			return nil, fmt.Errorf("%w: payload: %v", errInvalidPQExtension, err)
+		}
+		if len(data) != size {
+			return nil, fmt.Errorf("%w: payload length %d, want %d", errInvalidPQExtension, len(data), size)
+		}
+		if _, _, err := stream.Kind(); err != io.EOF {
+			return nil, fmt.Errorf("%w: extra payload fields", errInvalidPQExtension)
+		}
+	}
+	return data, nil
 }
 
 // secrets is called after the handshake is completed.
@@ -242,6 +328,12 @@ func (h *encHandshake) secrets(auth, authResp []byte) (secrets, error) {
 	if err != nil {
 		return secrets{}, err
 	}
+	hybrid := h.pqShared != nil
+	if hybrid {
+		// Both inputs are fixed-width secrets. The existing frame MAC setup
+		// below also binds the exact encrypted auth and ack packets.
+		ecdheSecret = crypto.Keccak256([]byte(rlpxPQDomain), ecdheSecret, h.pqShared)
+	}
 
 	// derive base secrets from ephemeral key agreement
 	sharedSecret := crypto.Keccak256(ecdheSecret, crypto.Keccak256(h.respNonce, h.initNonce))
@@ -250,6 +342,7 @@ func (h *encHandshake) secrets(auth, authResp []byte) (secrets, error) {
 		Remote: h.remote,
 		AES:    aesSecret,
 		MAC:    crypto.Keccak256(ecdheSecret, aesSecret),
+		hybrid: hybrid,
 	}
 
 	// setup sha3 instances for the MACs
@@ -278,12 +371,21 @@ func (h *encHandshake) staticSharedSecret(prv *ecdsa.PrivateKey) ([]byte, error)
 // it should be called on the dialing side of the connection.
 //
 // prv is the local client's private key.
-func initiatorEncHandshake(conn io.ReadWriter, prv *ecdsa.PrivateKey, remote *ecdsa.PublicKey) (s secrets, err error) {
+func initiatorEncHandshake(conn io.ReadWriter, prv *ecdsa.PrivateKey, remote *ecdsa.PublicKey, pqRequired bool) (s secrets, err error) {
 	h := &encHandshake{initiator: true, remote: ecies.ImportECDSAPublic(remote)}
 	authMsg, err := h.makeAuthMsg(prv)
 	if err != nil {
 		return s, err
 	}
+	pqKey, err := mlkem.GenerateKey768()
+	if err != nil {
+		return s, err
+	}
+	offer, err := encodePQExtension(pqKey.EncapsulationKey().Bytes())
+	if err != nil {
+		return s, err
+	}
+	authMsg.Rest = append(authMsg.Rest, offer)
 	authPacket, err := sealEIP8(authMsg, h)
 	if err != nil {
 		return s, err
@@ -296,6 +398,19 @@ func initiatorEncHandshake(conn io.ReadWriter, prv *ecdsa.PrivateKey, remote *ec
 	authRespPacket, err := readHandshakeMsg(authRespMsg, encAuthRespLen, prv, conn)
 	if err != nil {
 		return s, err
+	}
+	ciphertext, err := readPQExtension(authRespMsg.Rest, mlkem.CiphertextSize768)
+	if err != nil {
+		return s, err
+	}
+	if ciphertext != nil {
+		h.pqShared, err = pqKey.Decapsulate(ciphertext)
+		if err != nil {
+			return s, fmt.Errorf("%w: %v", errInvalidPQExtension, err)
+		}
+		defer clear(h.pqShared)
+	} else if pqRequired {
+		return s, errPQRequired
 	}
 	if err := h.handleAuthResp(authRespMsg); err != nil {
 		return s, err
@@ -346,11 +461,18 @@ func (h *encHandshake) handleAuthResp(msg *authRespV4) (err error) {
 // it should be called on the listening side of the connection.
 //
 // prv is the local client's private key.
-func receiverEncHandshake(conn io.ReadWriter, prv *ecdsa.PrivateKey) (s secrets, err error) {
+func receiverEncHandshake(conn io.ReadWriter, prv *ecdsa.PrivateKey, pqRequired bool) (s secrets, err error) {
 	authMsg := new(authMsgV4)
 	authPacket, err := readHandshakeMsg(authMsg, encAuthMsgLen, prv, conn)
 	if err != nil {
 		return s, err
+	}
+	keyBytes, err := readPQExtension(authMsg.Rest, mlkem.EncapsulationKeySize768)
+	if err != nil {
+		return s, err
+	}
+	if pqRequired && keyBytes == nil {
+		return s, errPQRequired
 	}
 	h := new(encHandshake)
 	if err := h.handleAuthMsg(authMsg, prv); err != nil {
@@ -360,6 +482,20 @@ func receiverEncHandshake(conn io.ReadWriter, prv *ecdsa.PrivateKey) (s secrets,
 	authRespMsg, err := h.makeAuthResp()
 	if err != nil {
 		return s, err
+	}
+	if keyBytes != nil {
+		key, err := mlkem.NewEncapsulationKey768(keyBytes)
+		if err != nil {
+			return s, fmt.Errorf("%w: %v", errInvalidPQExtension, err)
+		}
+		sharedKey, ciphertext := key.Encapsulate()
+		defer clear(sharedKey)
+		h.pqShared = sharedKey
+		response, err := encodePQExtension(ciphertext)
+		if err != nil {
+			return s, err
+		}
+		authRespMsg.Rest = append(authRespMsg.Rest, response)
 	}
 	var authRespPacket []byte
 	if authMsg.gotPlain {
@@ -455,8 +591,12 @@ func sealEIP8(msg interface{}, h *encHandshake) ([]byte, error) {
 	// the message distinguishable from pre-EIP-8 handshakes.
 	pad := padSpace[:mrand.Intn(len(padSpace)-100)+100]
 	buf.Write(pad)
+	size := buf.Len() + eciesOverhead
+	if size > math.MaxUint16 {
+		return nil, fmt.Errorf("RLPx handshake size %d exceeds uint16", size)
+	}
 	prefix := make([]byte, 2)
-	binary.BigEndian.PutUint16(prefix, uint16(buf.Len()+eciesOverhead))
+	binary.BigEndian.PutUint16(prefix, uint16(size))
 
 	enc, err := ecies.Encrypt(rand.Reader, h.remote, buf.Bytes(), nil, prefix)
 	return append(prefix, enc...), err

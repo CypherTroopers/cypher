@@ -17,6 +17,7 @@
 package node
 
 import (
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"net/http"
@@ -27,6 +28,7 @@ import (
 	"sync"
 
 	"github.com/cypherium/cypher/accounts"
+	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/core/rawdb"
 	"github.com/cypherium/cypher/ethdb"
 	"github.com/cypherium/cypher/event"
@@ -487,6 +489,61 @@ func (n *Node) Server() *p2p.Server {
 	defer n.lock.Unlock()
 
 	return n.server
+}
+
+// EnablePQTransport prepares the persistent ML-DSA devp2p identity before Start.
+func (n *Node) EnablePQTransport(domain common.Hash) error {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	if n.state != initializingState {
+		return errors.New("PQ transport must be configured before node startup")
+	}
+	key, err := loadPQNodeKey(n.config.ResolvePath("nodekey-mldsa"))
+	if err != nil {
+		return fmt.Errorf("PQ node key: %w", err)
+	}
+	n.server.PQTransport = &p2p.PQTransportConfig{Key: key, Domain: domain}
+	return nil
+}
+
+func loadPQNodeKey(path string) (*mldsa.PrivateKey, error) {
+	if path == "" {
+		return mldsa.GenerateKey(mldsa.MLDSA44())
+	}
+	seed, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		defer clear(seed)
+		return mldsa.NewPrivateKey(mldsa.MLDSA44(), seed)
+	case !os.IsNotExist(err):
+		return nil, err
+	}
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		return nil, err
+	}
+	seed = key.Bytes()
+	defer clear(seed)
+	f, err := os.CreateTemp(filepath.Dir(path), ".nodekey-mldsa-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.Write(seed); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return nil, err
+	}
+	return key, nil
 }
 
 // DataDir retrieves the current datadir used by the protocol stack.

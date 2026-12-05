@@ -42,15 +42,18 @@ import (
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/metrics"
 	"github.com/cypherium/cypher/params"
+	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/rlp"
 	"github.com/cypherium/cypher/trie"
 	lru "github.com/hashicorp/golang-lru"
 )
 
 var (
-	headBlockGauge     = metrics.NewRegisteredGauge("chain/head/block", nil)
-	headHeaderGauge    = metrics.NewRegisteredGauge("chain/head/header", nil)
-	headFastBlockGauge = metrics.NewRegisteredGauge("chain/head/receipt", nil)
+	headBlockGauge      = metrics.NewRegisteredGauge("chain/head/block", nil)
+	headHeaderGauge     = metrics.NewRegisteredGauge("chain/head/header", nil)
+	headFastBlockGauge  = metrics.NewRegisteredGauge("chain/head/receipt", nil)
+	headSignatureBytes  = metrics.NewRegisteredGauge("chain/head/signinfo/signature/bytes", nil)
+	headSignerMaskBytes = metrics.NewRegisteredGauge("chain/head/signinfo/mask/bytes", nil)
 
 	accountReadTimer   = metrics.NewRegisteredTimer("chain/account/reads", nil)
 	accountHashTimer   = metrics.NewRegisteredTimer("chain/account/hashes", nil)
@@ -407,7 +410,7 @@ func (bc *BlockChain) loadLastState() error {
 	}
 	// Everything seems to be fine, set as the head block
 	bc.currentBlock.Store(currentBlock)
-	headBlockGauge.Update(int64(currentBlock.NumberU64()))
+	updateHeadBlockMetrics(currentBlock)
 
 	// Restore the last known head header
 	currentHeader := currentBlock.Header()
@@ -489,7 +492,7 @@ func (bc *BlockChain) SetHead(head uint64) error {
 			// last step, however the direction of SetHead is from high
 			// to low, so it's safe the update in-memory markers directly.
 			bc.currentBlock.Store(newHeadBlock)
-			headBlockGauge.Update(int64(newHeadBlock.NumberU64()))
+			updateHeadBlockMetrics(newHeadBlock)
 		}
 		// Rewind the fast block in a simpleton way to the target head
 		if currentFastBlock := bc.CurrentFastBlock(); currentFastBlock != nil && header.Number.Uint64() < currentFastBlock.NumberU64() {
@@ -570,13 +573,19 @@ func (bc *BlockChain) FastSyncCommitHead(hash common.Hash) error {
 	if block == nil {
 		return fmt.Errorf("non existent block [%x…]", hash[:4])
 	}
+	if bc.chainConfig.IsPQConsensus(block.Number()) {
+		return errors.New("PQ consensus blocks require full sync")
+	}
+	if bc.chainConfig.IsPQTx(block.Number()) {
+		return errors.New("native PQ transaction blocks require full sync")
+	}
 	if _, err := trie.NewSecure(block.Root(), bc.stateCache.TrieDB()); err != nil {
 		return err
 	}
 	// If all checks out, manually set the head block
 	bc.chainmu.Lock()
 	bc.currentBlock.Store(block)
-	headBlockGauge.Update(int64(block.NumberU64()))
+	updateHeadBlockMetrics(block)
 	bc.chainmu.Unlock()
 
 	// Destroy any existing state snapshot and regenerate it in the background
@@ -669,7 +678,7 @@ func (bc *BlockChain) ResetWithGenesisBlock(genesis *types.Block) error {
 	// Last update all in-memory chain markers
 	bc.genesisBlock = genesis
 	bc.currentBlock.Store(bc.genesisBlock)
-	headBlockGauge.Update(int64(bc.genesisBlock.NumberU64()))
+	updateHeadBlockMetrics(bc.genesisBlock)
 	bc.hc.SetGenesis(bc.genesisBlock.Header())
 	bc.hc.SetCurrentHeader(bc.genesisBlock.Header())
 	bc.currentFastBlock.Store(bc.genesisBlock)
@@ -741,7 +750,7 @@ func (bc *BlockChain) writeHeadBlock(block *types.Block) {
 		headFastBlockGauge.Update(int64(block.NumberU64()))
 	}
 	bc.currentBlock.Store(block)
-	headBlockGauge.Update(int64(block.NumberU64()))
+	updateHeadBlockMetrics(block)
 }
 
 // Genesis retrieves the chain's genesis block.
@@ -1084,6 +1093,15 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 	)
 	// Do a sanity check that the provided chain is actually ordered and linked
 	for i := 0; i < len(blockChain); i++ {
+		if bc.chainConfig.IsPQConsensus(blockChain[i].Number()) {
+			return i, errors.New("PQ consensus blocks require full sync")
+		}
+		if bc.chainConfig.IsPQTx(blockChain[i].Number()) {
+			return i, errors.New("native PQ transaction blocks require full sync")
+		}
+		if err := validateBlockTxTypes(bc.chainConfig, blockChain[i]); err != nil {
+			return i, err
+		}
 		if i != 0 {
 			if blockChain[i].NumberU64() != blockChain[i-1].NumberU64()+1 || blockChain[i].ParentHash() != blockChain[i-1].Hash() {
 				log.Error("Non contiguous receipt insert", "number", blockChain[i].Number(), "hash", blockChain[i].Hash(), "parent", blockChain[i].ParentHash(),
@@ -1421,6 +1439,17 @@ func (bc *BlockChain) writeKnownBlock(block *types.Block) error {
 	bc.wg.Add(1)
 	defer bc.wg.Done()
 
+	if bc.chainConfig.IsPQConsensus(block.Number()) {
+		// SignInfo is excluded from the block hash. Promote the stored block
+		// with its own certificate instead of using an incoming copy.
+		block = bc.GetBlock(block.Hash(), block.NumberU64())
+		if block == nil {
+			return types.ErrUnknownAncestor
+		}
+		if err := bc.validator.VerifySignature(block); err != nil {
+			return err
+		}
+	}
 	current := bc.CurrentBlock()
 	if block.ParentHash() != current.Hash() {
 		if err := bc.reorg(current, block); err != nil {
@@ -1436,6 +1465,11 @@ func (bc *BlockChain) WriteBlockWithState(block *types.Block, receipts []*types.
 	bc.chainmu.Lock()
 	defer bc.chainmu.Unlock()
 
+	if bc.chainConfig.IsPQConsensus(block.Number()) {
+		if err := bc.validator.VerifySignature(block); err != nil {
+			return NonStatTy, err
+		}
+	}
 	return bc.writeBlockWithState(block, receipts, logs, state, emitHeadEvent)
 }
 
@@ -1633,11 +1667,85 @@ func (bc *BlockChain) emergencyRollback(targetNumber uint64) error {
 		return err
 	}
 
-	bc.currentBlock.Store(bc.GetBlockByHash(targetHash))
+	block := bc.GetBlockByHash(targetHash)
+	bc.currentBlock.Store(block)
+	if block != nil {
+		updateHeadBlockMetrics(block)
+	}
 	bc.hc.SetCurrentHeader(bc.GetHeaderByHash(targetHash))
 
 	log.Info("Emergency rollback executed", "target", targetNumber)
 	return nil
+}
+
+func updateHeadBlockMetrics(block *types.Block) {
+	if !metrics.Enabled {
+		return
+	}
+	headBlockGauge.Update(int64(block.NumberU64()))
+	signInfo := block.SignInfo()
+	headSignatureBytes.Update(int64(len(signInfo.Signature)))
+	headSignerMaskBytes.Update(int64(len(signInfo.Exceptions)))
+}
+
+// PQKeyDomain identifies this transaction chain for validator key proofs.
+func (bc *BlockChain) PQKeyDomain() bftview.PQKeyDomain {
+	return bftview.PQKeyDomain{Genesis: bc.Genesis().Hash(), ChainID: bc.chainConfig.ChainID}
+}
+
+// ValidateEmbeddedKeyBlock applies the same PQ registration rules during voting
+// and block insertion. The enclosing transaction block's QC commits the proof.
+func (bc *BlockChain) ValidateEmbeddedKeyBlock(block *types.Block, keyBlock *types.KeyBlock) error {
+	_, err := bc.checkEmbeddedKeyBlock(block, keyBlock)
+	return err
+}
+
+func (bc *BlockChain) checkEmbeddedKeyBlock(block *types.Block, keyBlock *types.KeyBlock) (*bftview.Committee, error) {
+	if keyBlock == nil {
+		return nil, errors.New("invalid embedded key block")
+	}
+	height := block.Number()
+	active := bc.chainConfig.IsPQKeyRegistration(height)
+	registration := keyBlock.BlockType() == types.PQKeyRegistration
+	if registration && bc.chainConfig.IsPQRetireLegacy(height) {
+		return nil, errors.New("legacy validator key registration is closed")
+	}
+	pqIncoming := bftview.HasPQKeyEncoding(keyBlock.InPubKey())
+	if !active && (registration || pqIncoming || bftview.HasPQKeyEncoding(keyBlock.LeaderPubKey()) || bftview.HasPQKeyEncoding(keyBlock.OutPubKey())) {
+		return nil, errors.New("PQ committee key before registration fork")
+	}
+	if active && keyBlock.HasNewNode() {
+		if err := bftview.ValidateCandidateKey(bc.chainConfig, height, bc.PQKeyDomain(), keyBlock.InPubKey(), keyBlock.InAddress()); err != nil {
+			return nil, err
+		}
+	}
+	if active {
+		domain := bc.PQKeyDomain()
+		return bc.keyBlockChain.deriveEmbeddedCommittee(block, keyBlock, &domain)
+	}
+	if bc.chainConfig.IsKeyBlockValidation(height) {
+		_, err := bc.keyBlockChain.deriveEmbeddedCommittee(block, keyBlock, nil)
+		return nil, err
+	}
+	return nil, nil
+}
+
+// Store the derived PQ roster during block insertion so the next block's
+// certificate can use it. A complete roster may have routing data that the
+// key block does not commit.
+func (bc *BlockChain) storeEmbeddedPQCommittee(block *types.KeyBlock, committee *bftview.Committee) error {
+	key := rawdb.CommitteeKey(block.NumberU64(), block.Hash())
+	if raw, err := bc.db.Get(key); err == nil {
+		var existing bftview.Committee
+		if rlp.DecodeBytes(raw, &existing) == nil && existing.HasIP() && existing.RlpHash() == block.CommitteeHash() {
+			return nil
+		}
+	}
+	raw, err := rlp.EncodeToBytes(committee)
+	if err != nil {
+		return err
+	}
+	return bc.db.Put(key, raw)
 }
 
 // InsertChain attempts to insert the given batch of blocks in to the canonical
@@ -1865,8 +1973,19 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool, verifySi
 			lastCanon = block
 			continue
 		}
-		if verifySign {
+		// HotStuff's local fast insertion path must enforce the same rule as
+		// full sync from the actual block height, independently of message height.
+		if verifySign || bc.chainConfig.IsPQConsensus(block.Number()) {
 			err := bc.validator.VerifySignature(block)
+			if err != nil {
+				return it.index, err
+			}
+		}
+		var embeddedKeyBlock *types.KeyBlock
+		var pqCommittee *bftview.Committee
+		if block.BlockType() == types.Key_Block {
+			embeddedKeyBlock = types.DecodeToKeyBlock(block.KeyInfo())
+			pqCommittee, err = bc.checkEmbeddedKeyBlock(block, embeddedKeyBlock)
 			if err != nil {
 				return it.index, err
 			}
@@ -1935,6 +2054,11 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool, verifySi
 		storageHashTimer.Update(statedb.StorageHashes) // Storage hashes are complete, we can mark them
 
 		blockValidationTimer.Update(time.Since(substart) - (statedb.AccountHashes + statedb.StorageHashes - triehash))
+		if pqCommittee != nil {
+			if err := bc.storeEmbeddedPQCommittee(embeddedKeyBlock, pqCommittee); err != nil {
+				return it.index, err
+			}
+		}
 		// Write the block to the chain and get the status.
 		substart = time.Now()
 		status, err := bc.writeBlockWithState(block, receipts, logs, statedb, false)
@@ -1943,8 +2067,8 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool, verifySi
 			return it.index, err
 		}
 		//--write keyblock----------------------------------------------------------------------------------------------
-		if block.BlockType() == types.Key_Block {
-			err := bc.keyBlockChain.InsertBlockFromData(block.KeyInfo())
+		if embeddedKeyBlock != nil {
+			err := bc.keyBlockChain.insertEmbeddedKeyBlock(embeddedKeyBlock)
 			if err != nil {
 				return it.index, err
 			}
@@ -2061,6 +2185,11 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator) (i
 		externTd = new(big.Int).Add(externTd, block.Difficulty())
 
 		if !bc.HasBlock(block.Hash(), block.NumberU64()) {
+			if bc.chainConfig.IsPQConsensus(block.Number()) {
+				if err := bc.validator.VerifySignature(block); err != nil {
+					return it.index, err
+				}
+			}
 			start := time.Now()
 			if err := bc.writeBlockWithoutState(block, externTd); err != nil {
 				return it.index, err

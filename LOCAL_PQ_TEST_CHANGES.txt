@@ -1,0 +1,314 @@
+Post-quantum test environment changes and restoration notes
+Recorded on 2026-12-04 (Europe/Berlin)
+Server vmi3815981, working directory /root/cypher
+Git branch go.mod, baseline commit 0113f24
+
+This record covers the local setup through committee rescue.
+The post-quantum fork originally considered for block 450000 is separate work.
+The local setup did not include a GitHub commit or push.
+
+1. Tracked source code and executable
+
+  params/protocol_params.go
+    Appended 21 test wallet addresses to params.TrustedAddressList in order
+    from start0.sh through start20.sh.
+
+  eth/api_backend.go
+    Added key block height 370374 to rescueTrustHeights. Rescue at that height
+    requires Unix IPC. The operation rejects a key block height change while it
+    is reading the configuration file.
+
+  internal/ethapi/api.go and internal/ethapi/backend.go
+    Pass the connection context from eth_rescueCommittee to the backend.
+    The RPC method name and the JSON argument configPath retain their prior form.
+
+  rpc/ipc.go and rpc/handler.go
+    Let the RPC handler identify a connection received over a Unix socket.
+    Verified the distinction using separate HTTP, WebSocket, and Unix IPC calls.
+
+  build/bin/cypher
+    The launch scripts for all 21 nodes reference this executable. The operator
+    installed the rescue-capable build and restarted the nodes. The executable
+    already differed from the tracked version at the start of the work.
+    SHA-256 at the time of this record
+      1034116db7880566933071423383af9d697ce97825db7275b51ac1ef154dce95
+    SHA-256 of the executable in commit 0113f24
+      e9dc2ab7c79504aff822f32fdf285ee8072762fd0d110a8e8fb2f00d8724211f
+    The separate build verification executable is /tmp/cypher-rescue-build.A3sWWM/cypher.
+
+2. Startup scripts and processes
+
+  start0.sh through start20.sh (pre-existing, untracked files)
+    All 21 scripts use network ID 16166, --netrestrict 127.0.0.0/8, and
+    --discovery.dns "". The --bootnodes argument is empty in start0.sh.
+    Scripts start1.sh through start20.sh use the PM2 BOOTNODE environment
+    variable to reach node 0 at 127.0.0.1:6000.
+    Startup uses P2P ports 6000–6020 and committee ports 7100–7120.
+    The existing HTTP endpoints on 8000–8020 and WebSocket endpoints on
+    8546–8566 listen on 127.0.0.1. Committee nodes advertise 127.0.0.1 as well.
+
+  attach.sh (new, untracked file)
+    Run ./attach.sh N to connect to chaindbN/cypher.ipc, where N is 0–20.
+
+  PM2
+    The target jobs are start0.sh through start20.sh under /root/.pm2.
+    Each job uses /usr/bin/nsenter to enter the same network namespace and
+    /bin/bash to execute its startup script. The PM2 process under
+    /tmp/cypher-pm2-local.FbMY7j provides the namespace reference.
+    There were zero external P2P connections before rescue and miner.start.
+
+3. Databases, wallets, and committee
+
+  Chain data
+    Copied chaindbname/cypher/chaindata to cypher/chaindata in every data
+    directory from chaindb0 through chaindb20. Verified the copy, including
+    ancient data. The previous destination databases were removed at the
+    operator's request. The operator confirmed that the old chain is running
+    from a separate server's chaindata. Restoration on this server excludes
+    the old databases. Keep chaindbname/cypher/chaindata as a test snapshot.
+
+  Ed25519 wallets
+    Created one test wallet over IPC for each of the 21 nodes. The manifest
+    identifying the created key files is at
+    /root/.local/share/cypher-test-wallets/20261204T145758Z-vdejertx/accounts.json
+    and records each node number, address, and key file path. The shared
+    passphrase is in an owner-only file in the same directory. This record
+    contains neither passphrases nor private keys.
+
+  rescue-committee.local.draft.json (new, untracked file)
+    This is the rescue configuration with keyBlockNumer set to 370374.
+    It specifies each member's wallet, BLS public key, and one endpoint in
+    the range 127.0.0.1:7100–7120. Called eth_rescueCommittee over IPC on all
+    21 nodes to replace the committee at height 370374 and verified roster
+    contents and order on each node.
+    The earlier roster was saved at /tmp/cypher-rescue-370374.Mp9Rzu/committees-before.json.
+    That file is a roster copy. Preserve any needed files under /tmp before
+    the end of testing.
+
+  Baseline blocks at the start of the test
+    Tx block 389029
+      0xa653313c6bcf322498a2fe810983c66e56b30225d7e161991966a50413af08b3
+    Key block 370374
+      0x2696c6d1cb221db562101fab03345493146c07fbd3bb8ba40fef39d29afcf484
+
+  Mining and committee verification
+    Called miner.start(1, the node's wallet, the shared passphrase) on all
+    21 nodes. Verified key block 370375 and its containing Tx block 389030.
+    The key block is a PaceReconfig and had the same hash on all 21 nodes.
+      0x08cabaac5263f4b46352251e2425add18bf1ddab47e5150f0e157c6b450c97a3
+
+4. Restoration after testing
+
+  (1) Inspect the job list under /root/.pm2 and stop the jobs named start0.sh
+      through start20.sh. Wait for the cypher processes to exit before working
+      on the executable or databases. Use the same 21 names if removing the
+      PM2 registrations.
+
+      names=()
+      for i in {0..20}; do names+=("start${i}.sh"); done
+      PM2_HOME=/root/.pm2 pm2 stop "${names[@]}"
+
+  (2) Extract the six-file source patch from the appendix and check whether
+      it can be applied in reverse. A reverse application can retain later
+      post-quantum changes in the same files. If the check reports a conflict,
+      consult the appendix and revert the setup edits individually.
+
+      cd /root/cypher
+      prep_patch=$(mktemp /tmp/cypher-pq-prep.XXXXXX)
+      sed -n '/^----- BEGIN LOCAL PREP PATCH -----$/,/^----- END LOCAL PREP PATCH -----$/p' \
+        LOCAL_PQ_TEST_CHANGES.txt | sed '1d;$d' > "$prep_patch"
+      test -s "$prep_patch" && git apply --reverse --check "$prep_patch"
+
+      After the check passes, apply the patch in reverse when it is time to
+      restore the environment.
+
+      git apply --reverse "$prep_patch"
+
+      Inspect the working-tree diff and verify that the post-quantum changes
+      are still present.
+
+  (3) Prefer the saved pre-test executable when restoring the binary. The
+      following command refers to the version tracked at the baseline commit.
+
+      git restore --source=0113f24 --worktree -- build/bin/cypher
+
+      The match between the tracked version and the pre-test server executable
+      was not verified.
+
+  (4) Use the pre-change copies of start0.sh through start20.sh if available.
+      These files are untracked, so use section 2 to identify and review each
+      value to restore if no copies are available. Archive or remove the new
+      attach.sh and rescue JSON once they are no longer needed.
+
+  (5) Sections (1)–(4) cover restoration. The rescued committee and generated
+      blocks are stored in the test chaindata on this server. Keep that data if
+      needed as a test result. If removing test wallets, limit the operation
+      to the 21 key files listed in the manifest.
+
+Appendix. Test environment setup patch
+----- BEGIN LOCAL PREP PATCH -----
+diff --git a/eth/api_backend.go b/eth/api_backend.go
+index 2ec2e6b..3b69a0a 100755
+--- a/eth/api_backend.go
++++ b/eth/api_backend.go
+@@ -86,7 +86,13 @@ func (b *EthAPIBackend) CommitteeMembers(ctx context.Context, blockNr rpc.BlockN
+ 	return b.eth.keyBlockChain.GetCommitteeByNumber(uint64(blockNr)), nil
+ }
+ 
+-func (b *EthAPIBackend) RescueCommittee(configPath string) (*bftview.Committee, common.Hash, error) {
++func (b *EthAPIBackend) RescueCommittee(ctx context.Context, configPath string) (*bftview.Committee, common.Hash, error) {
++	const localTestRescueHeight uint64 = 370374
++	currentKeyNumber := b.KeyBlockNumber()
++	if currentKeyNumber == localTestRescueHeight && !rpc.IsUnixIPC(ctx) {
++		return nil, common.Hash{}, errors.New("committee rescue at key block 370374 requires Unix IPC")
++	}
++
+ 	data, err := ioutil.ReadFile(configPath)
+ 	if err != nil {
+ 		return nil, common.Hash{}, fmt.Errorf("failed to read config file: %v", err)
+@@ -97,14 +103,13 @@ func (b *EthAPIBackend) RescueCommittee(configPath string) (*bftview.Committee,
+ 		return nil, common.Hash{}, fmt.Errorf("failed to parse config: %v", err)
+ 	}
+ 
+-	log.Info("RescueCommittee, latetKeyNumber:%d, configNumber:%d", b.KeyBlockNumber(), config.KeyBlockNumber)
++	log.Info("RescueCommittee", "latestKeyNumber", currentKeyNumber, "configNumber", config.KeyBlockNumber)
+ 
+ 	// Define trusted key block heights for rescue operations
+-	rescueTrustHeights := []uint64{178145, 313785} // replace with actual trusted heights
++	rescueTrustHeights := []uint64{178145, 313785, localTestRescueHeight}
+ 
+ 	// Check if KeyBlockNumber matches and exists in trusted heights array
+-	currentKeyNumber := b.KeyBlockNumber()
+-	if currentKeyNumber != config.KeyBlockNumber {
++	if currentKeyNumber != config.KeyBlockNumber || b.KeyBlockNumber() != currentKeyNumber {
+ 		return nil, common.Hash{}, errors.New("not the newest keynumber")
+ 	}
+ 
+diff --git a/internal/ethapi/api.go b/internal/ethapi/api.go
+index 0d2f992..4380bd6 100755
+--- a/internal/ethapi/api.go
++++ b/internal/ethapi/api.go
+@@ -623,17 +623,17 @@ func (s *PublicBlockChainAPI) KeyBlockNumber() hexutil.Uint64 {
+ 	return hexutil.Uint64(keyblock.NumberU64())
+ }
+ 
+-func (s *PublicBlockChainAPI) RescueCommittee(args bftview.RescueCommitteeArgs) (bool, error) {
+-    committee, keyBlockHash, err := s.b.RescueCommittee(args.ConfigPath)
+-    if err != nil {
+-        return false, err
+-    }
++func (s *PublicBlockChainAPI) RescueCommittee(ctx context.Context, args bftview.RescueCommitteeArgs) (bool, error) {
++	committee, keyBlockHash, err := s.b.RescueCommittee(ctx, args.ConfigPath)
++	if err != nil {
++		return false, err
++	}
+ 	if (keyBlockHash == common.Hash{}) {
+-        return false, errors.New("key block hash is empty (invalid config)")
+-    }
+-    keyblock := s.b.GetKeyBlockChain().GetBlockByHash(keyBlockHash)
+-    bftview.SetRescueMode(keyblock.NumberU64(), keyblock.Hash(), committee)
+-    return true, nil
++		return false, errors.New("key block hash is empty (invalid config)")
++	}
++	keyblock := s.b.GetKeyBlockChain().GetBlockByHash(keyBlockHash)
++	bftview.SetRescueMode(keyblock.NumberU64(), keyblock.Hash(), committee)
++	return true, nil
+ }
+ 
+ // GetBalance returns the amount of wei for the given address in the state of the
+diff --git a/internal/ethapi/backend.go b/internal/ethapi/backend.go
+index 9c3bf69..5e5f2d5 100755
+--- a/internal/ethapi/backend.go
++++ b/internal/ethapi/backend.go
+@@ -66,7 +66,7 @@ type Backend interface {
+ 	KeyBlockByHash(ctx context.Context, blockHash common.Hash) (*types.KeyBlock, error)
+ 	BlockByNumberOrHash(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (*types.Block, error)
+ 	KeyBlockNumber() uint64
+-	RescueCommittee(configPath string) (*bftview.Committee, common.Hash, error)
++	RescueCommittee(ctx context.Context, configPath string) (*bftview.Committee, common.Hash, error)
+ 	StateAndHeaderByNumber(ctx context.Context, number rpc.BlockNumber) (*state.StateDB, *types.Header, error)
+ 	StateAndHeaderByNumberOrHash(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (*state.StateDB, *types.Header, error)
+ 	GetReceipts(ctx context.Context, hash common.Hash) (types.Receipts, error)
+diff --git a/params/protocol_params.go b/params/protocol_params.go
+index b00dfde..0bc1d63 100755
+--- a/params/protocol_params.go
++++ b/params/protocol_params.go
+@@ -263,6 +263,29 @@ var (
+ 		common.HexToAddress("0x74cd80354f9ae8989f8afd93477c267229cc7d69"),
+ 		common.HexToAddress("0xd3d21134f2ef4886cac5a4b91ca4cc69ed8052db"),
+ 		common.HexToAddress("0x01d5a57c84911e06dad39628f7b2d7e7c20f1ed7"),
++
++		// Wallets for the local 21-node post-quantum test.
++		common.HexToAddress("0x8cf051940cf82cb4f2bc23e7cc0a8309d96252da"),
++		common.HexToAddress("0x973120bd810f5680a6dd1caf42e3f5e7ce90c47c"),
++		common.HexToAddress("0x0268a274f47fc16afb27983a4bed776c767f3a9f"),
++		common.HexToAddress("0xbfa74d0420815ef6a325d1ba52c38433ae10a36c"),
++		common.HexToAddress("0x89b88b676c3c6852983bda646515938358dc82ab"),
++		common.HexToAddress("0x61a9614500aa8d6a07a0a8feb5d2101bb5908b3d"),
++		common.HexToAddress("0x4227adf31ba757ecf9c08dba2befd00072999786"),
++		common.HexToAddress("0xa3ddf3203b3bbfe28057a053268c259471e5a891"),
++		common.HexToAddress("0x122884672b681b24d658c262f0ee7ae33ccf9118"),
++		common.HexToAddress("0x3584c83c6ce1e72631236eebfeeb2ee040d95971"),
++		common.HexToAddress("0xef0dd968bfcc81e2f827da1b96e56418b32650ff"),
++		common.HexToAddress("0x7c58332f1e9e40107eb1086887d7fd0f0a9bc7f3"),
++		common.HexToAddress("0x2db39f2138308795381088c028286a3ed04111bf"),
++		common.HexToAddress("0xd209f7a680e189945af6f8d4af1acfe381df603b"),
++		common.HexToAddress("0x185b918cbe6b89fef32c53f5e3cb2e70789a63f0"),
++		common.HexToAddress("0xf305bfe0dd526ee173cfc91073025806ac059eb4"),
++		common.HexToAddress("0x61125948c63aa5e389cc943f357e1a95b61be433"),
++		common.HexToAddress("0x046fb0db4c07419f87878d707c788570eda4286c"),
++		common.HexToAddress("0xb28a4fd59fab83ebf06b272eb73e10e88451f2e4"),
++		common.HexToAddress("0x6fc920e95182e376bcef06d73948b3f253e7dd21"),
++		common.HexToAddress("0x96be0e2bf5bb3f544194dffc93475688403ad303"),
+ 	}
+ )
+ 
+diff --git a/rpc/handler.go b/rpc/handler.go
+index 89784b3..4551484 100755
+--- a/rpc/handler.go
++++ b/rpc/handler.go
+@@ -72,6 +72,9 @@ type callProc struct {
+ }
+ 
+ func newHandler(connCtx context.Context, conn jsonWriter, idgen func() ID, reg *serviceRegistry) *handler {
++	if _, ok := conn.(unixIPCCodec); ok {
++		connCtx = context.WithValue(connCtx, unixIPCContextKey{}, true)
++	}
+ 	rootCtx, cancelRoot := context.WithCancel(connCtx)
+ 	h := &handler{
+ 		reg:            reg,
+diff --git a/rpc/ipc.go b/rpc/ipc.go
+index 165f6a8..30213b9 100755
+--- a/rpc/ipc.go
++++ b/rpc/ipc.go
+@@ -24,6 +24,16 @@ import (
+ 	"github.com/cypherium/cypher/p2p/netutil"
+ )
+ 
++type unixIPCCodec struct{ ServerCodec }
++
++type unixIPCContextKey struct{}
++
++// IsUnixIPC reports whether the server received the request over a Unix socket.
++func IsUnixIPC(ctx context.Context) bool {
++	local, _ := ctx.Value(unixIPCContextKey{}).(bool)
++	return local
++}
++
+ // ServeListener accepts connections on l, serving JSON-RPC on them.
+ func (s *Server) ServeListener(l net.Listener) error {
+ 	for {
+@@ -35,7 +45,11 @@ func (s *Server) ServeListener(l net.Listener) error {
+ 			return err
+ 		}
+ 		log.Trace("Accepted RPC connection", "conn", conn.RemoteAddr())
+-		go s.ServeCodec(NewCodec(conn), 0)
++		codec := NewCodec(conn)
++		if _, ok := conn.(*net.UnixConn); ok {
++			codec = unixIPCCodec{codec}
++		}
++		go s.ServeCodec(codec, 0)
+ 	}
+ }
+ 
+----- END LOCAL PREP PATCH -----

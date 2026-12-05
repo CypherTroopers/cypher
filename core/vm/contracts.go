@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -28,6 +29,7 @@ import (
 	"github.com/cypherium/cypher/crypto/blake2b"
 	"github.com/cypherium/cypher/crypto/bls12381"
 	"github.com/cypherium/cypher/crypto/bn256"
+	"github.com/cypherium/cypher/metrics"
 	"github.com/cypherium/cypher/params"
 
 	//lint:ignore SA1019 Needed for precompile
@@ -40,6 +42,16 @@ import (
 type PrecompiledContract interface {
 	RequiredGas(input []byte) uint64  // RequiredPrice calculates the contract gas use
 	Run(input []byte) ([]byte, error) // Run runs the precompiled contract
+}
+
+var errLegacyPrecompileRetired = errors.New("legacy cryptographic precompile is retired")
+
+type retiredPrecompile struct{}
+
+func (retiredPrecompile) RequiredGas([]byte) uint64 { return 0 }
+
+func (retiredPrecompile) Run([]byte) ([]byte, error) {
+	return nil, errLegacyPrecompileRetired
 }
 
 // PrecompiledContractsHomestead contains the default set of pre-compiled Ethereum
@@ -78,6 +90,20 @@ var PrecompiledContractsIstanbul = map[common.Address]PrecompiledContract{
 	common.BytesToAddress([]byte{9}): &blake2F{},
 }
 
+// PrecompiledContractsPQ contains the Istanbul contracts and ML-DSA verification.
+var PrecompiledContractsPQ = map[common.Address]PrecompiledContract{
+	common.BytesToAddress([]byte{1}):          &ecrecover{},
+	common.BytesToAddress([]byte{2}):          &sha256hash{},
+	common.BytesToAddress([]byte{3}):          &ripemd160hash{},
+	common.BytesToAddress([]byte{4}):          &dataCopy{},
+	common.BytesToAddress([]byte{5}):          &bigModExp{},
+	common.BytesToAddress([]byte{6}):          &bn256AddIstanbul{},
+	common.BytesToAddress([]byte{7}):          &bn256ScalarMulIstanbul{},
+	common.BytesToAddress([]byte{8}):          &bn256PairingIstanbul{},
+	common.BytesToAddress([]byte{9}):          &blake2F{},
+	common.BytesToAddress([]byte{0xc0, 0xde}): &mldsaVerify{},
+}
+
 // PrecompiledContractsYoloV1 contains the default set of pre-compiled Ethereum
 // contracts used in the Yolo v1 test release.
 var PrecompiledContractsYoloV1 = map[common.Address]PrecompiledContract{
@@ -108,12 +134,83 @@ var PrecompiledContractsYoloV1 = map[common.Address]PrecompiledContract{
 // - any error that occurred
 func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas uint64) (ret []byte, remainingGas uint64, err error) {
 	gasCost := p.RequiredGas(input)
+	_, isMLDSA := p.(*mldsaVerify)
+	recordMLDSA := metrics.Enabled && isMLDSA
+	if recordMLDSA {
+		mldsaCalls.Inc(1)
+	}
 	if suppliedGas < gasCost {
+		if recordMLDSA {
+			mldsaOutOfGas.Inc(1)
+		}
 		return nil, 0, ErrOutOfGas
 	}
 	suppliedGas -= gasCost
 	output, err := p.Run(input)
+	if recordMLDSA {
+		mldsaGasCharged.Inc(int64(gasCost))
+		switch {
+		case err != nil:
+			mldsaMalformed.Inc(1)
+		case output[31] == 1:
+			mldsaValid.Inc(1)
+		default:
+			mldsaInvalid.Inc(1)
+		}
+	}
 	return output, suppliedGas, err
+}
+
+const (
+	mldsaVerifyParamID   = 0x02 // ML-DSA-44
+	mldsaVerifyHeaderLen = 2
+	mldsaVerifyFixedLen  = mldsaVerifyHeaderLen + mldsa.MLDSA44PublicKeySize + mldsa.MLDSA44SignatureSize
+)
+
+var (
+	errMLDSAInvalidInput = errors.New("invalid ML-DSA verification input")
+
+	mldsaCalls      = metrics.NewRegisteredCounter("evm/precompile/mldsa44/calls", nil)
+	mldsaValid      = metrics.NewRegisteredCounter("evm/precompile/mldsa44/valid", nil)
+	mldsaInvalid    = metrics.NewRegisteredCounter("evm/precompile/mldsa44/invalid_signature", nil)
+	mldsaMalformed  = metrics.NewRegisteredCounter("evm/precompile/mldsa44/malformed_input", nil)
+	mldsaOutOfGas   = metrics.NewRegisteredCounter("evm/precompile/mldsa44/out_of_gas", nil)
+	mldsaGasCharged = metrics.NewRegisteredCounter("evm/precompile/mldsa44/gas", nil)
+)
+
+// mldsaVerify implements pure ML-DSA-44 verification (FIPS 204).
+// The input is paramID || ctxLen || context || public key || signature || message.
+type mldsaVerify struct{}
+
+func (*mldsaVerify) RequiredGas(input []byte) uint64 {
+	if len(input) < mldsaVerifyHeaderLen {
+		return params.MLDSAVerifyBaseGas
+	}
+	messageOffset := mldsaVerifyFixedLen + int(input[1])
+	messageLen := max(0, len(input)-messageOffset)
+	return params.MLDSAVerifyBaseGas + (uint64(messageLen)+31)/32*params.MLDSAVerifyPerWordGas
+}
+
+func (*mldsaVerify) Run(input []byte) ([]byte, error) {
+	if len(input) < mldsaVerifyFixedLen || input[0] != mldsaVerifyParamID {
+		return nil, errMLDSAInvalidInput
+	}
+	messageOffset := mldsaVerifyFixedLen + int(input[1])
+	if len(input) < messageOffset || len(input)-messageOffset > params.MLDSAVerifyMaxMsgLen {
+		return nil, errMLDSAInvalidInput
+	}
+	contextEnd := mldsaVerifyHeaderLen + int(input[1])
+	keyEnd := contextEnd + mldsa.MLDSA44PublicKeySize
+	key, err := mldsa.NewPublicKey(mldsa.MLDSA44(), input[contextEnd:keyEnd])
+	if err != nil {
+		return nil, errMLDSAInvalidInput
+	}
+	opts := &mldsa.Options{Context: string(input[mldsaVerifyHeaderLen:contextEnd])}
+	result := make([]byte, 32)
+	if mldsa.Verify(key, input[messageOffset:], input[keyEnd:messageOffset], opts) == nil {
+		result[31] = 1
+	}
+	return result, nil
 }
 
 // ECRECOVER implemented as a native contract.

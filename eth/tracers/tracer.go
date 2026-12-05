@@ -288,7 +288,8 @@ func (cw *contractWrapper) pushObject(vm *duktape.Context) {
 type Tracer struct {
 	inited bool // Flag whether the context was already inited from the EVM
 
-	vm *duktape.Context // Javascript VM instance
+	vm  *duktape.Context // Javascript VM instance
+	evm *vm.EVM          // EVM whose rules apply to the trace
 
 	tracerObject int // Stack index of the tracer JavaScript object
 	stateObject  int // Stack index of the global state to pull arguments from
@@ -399,7 +400,12 @@ func New(code string) (*Tracer, error) {
 		return 1
 	})
 	tracer.vm.PushGlobalGoFunction("isPrecompiled", func(ctx *duktape.Context) int {
-		_, ok := vm.PrecompiledContractsIstanbul[common.BytesToAddress(popSlice(ctx))]
+		addr := common.BytesToAddress(popSlice(ctx))
+		if tracer.evm != nil {
+			ctx.PushBoolean(tracer.evm.IsPrecompile(addr))
+			return 1
+		}
+		_, ok := vm.PrecompiledContractsIstanbul[addr]
 		ctx.PushBoolean(ok)
 		return 1
 	})
@@ -523,6 +529,11 @@ func (jst *Tracer) call(method string, args ...string) (json.RawMessage, error) 
 
 func wrapError(context string, err error) error {
 	return fmt.Errorf("%v    in server-side tracer function '%v'", err, context)
+}
+
+// CaptureEVM binds the tracer to the EVM before execution begins.
+func (jst *Tracer) CaptureEVM(evm *vm.EVM) {
+	jst.evm = evm
 }
 
 // CaptureStart implements the Tracer interface to initialize the tracing operation.

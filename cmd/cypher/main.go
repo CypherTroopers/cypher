@@ -40,6 +40,7 @@ import (
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/metrics"
 	"github.com/cypherium/cypher/node"
+	"github.com/cypherium/cypher/reconfig/hotstuff"
 	gopsutil "github.com/shirou/gopsutil/mem"
 	cli "gopkg.in/urfave/cli.v1"
 )
@@ -76,6 +77,8 @@ var (
 		utils.EthashDatasetsInMemoryFlag,
 		utils.EthashDatasetsOnDiskFlag,
 		utils.EthashDatasetsLockMmapFlag,
+		utils.HotstuffStrictPrepareFlag,
+		utils.HotstuffCheckLeaderFlag,
 		utils.TxPoolLocalsFlag,
 		utils.TxPoolNoLocalsFlag,
 		utils.TxPoolJournalFlag,
@@ -133,6 +136,7 @@ var (
 		utils.NATFlag,
 		utils.NoDiscoverFlag,
 		utils.DiscoveryV5Flag,
+		utils.P2PPQRequiredFlag,
 		utils.NetrestrictFlag,
 		utils.NodeKeyFileFlag,
 		utils.NodeKeyHexFlag,
@@ -196,6 +200,9 @@ var (
 
 	reconfigFlags = []cli.Flag{
 		utils.RnetPortFlag,
+		utils.RnetPQFlag,
+		utils.RnetPQRequiredFlag,
+		utils.RnetPQAuthFlag,
 		utils.EnabledTPSFlag,
 	}
 
@@ -369,6 +376,8 @@ func cypher(ctx *cli.Context) error {
 // - Enrich eth/les service with ContractAuthorizationProvider for multitenancy support if prequisites are met
 func startNode(ctx *cli.Context, stack *node.Node, backend ethapi.Backend) {
 	log.DoEmitCheckpoints = ctx.GlobalBool(utils.EmitCheckpointsFlag.Name)
+	hotstuff.StrictPrepare.Store(ctx.GlobalBool(utils.HotstuffStrictPrepareFlag.Name))
+	hotstuff.CheckLeader.Store(ctx.GlobalBool(utils.HotstuffCheckLeaderFlag.Name))
 	debug.Memsize.Add("node", stack)
 
 	// Start up the node itself

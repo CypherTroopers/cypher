@@ -1,0 +1,779 @@
+Cypherium post-quantum upgrade plan and progress log
+Updated on 2026-12-05 (Europe/Berlin)
+Scope /root/cypher, original branch go.mod, baseline commit 0113f24
+Design inputs Cypher Post-Quantum Implementation Plan v1.0 and
+              PQ Roadmap Feasibility Review v2, shared in the conversation
+
+Current status
+  Test environment  All 21 nodes on the existing test chain passed Tx heights
+                    390000 and 390020. Tx 390000 activated ML-DSA verification
+                    and registered all 21 validator keys. Tx 390020 required
+                    BLS and ML-DSA certificates. Verification continued through
+                    390021. The local heights are in params/config.go.
+                    P2–P4 rehearsal candidates are commented in the same file.
+                    All 21 nodes have P4 identities and standby peer lists.
+  PQ implementation P-1 verification is complete. A network of 21 updated
+                    nodes tested H2 and H3. A corrected build also reopened
+                    the synchronized historical database and read its blocks.
+                    P0-F1–F3, P0-T1–T2, P0-W1, P0-O1, P1-D1–D5, P2-X1–X2,
+                    P3-Z1, and P4 were verified on temporary networks.
+  Production        Activation has not taken place. Production activation
+                    heights and migration windows for P0 through P4 are open.
+  First production  Tx block 450000 is a candidate. Record the selected
+  fork candidate    features, values, activation date, and P1 and later
+                    heights here. This is a transaction block height.
+  Local setup       See LOCAL_PQ_TEST_CHANGES.txt for rescue changes,
+                    observed block hashes, and the patch used for restoration.
+
+How to update this log
+  Mark each item Not started, In progress, Implemented, Verified, or On hold.
+  Implemented means the code is present. Verified means the checks listed for
+  the item passed. Record the network and height of any fork activation.
+  When work starts, finishes, or goes on hold, update its item and append the
+  date, result, and test command or reference to the log or diff. Record open
+  questions. Track each item individually when work overlaps.
+
+Chain and operational assumptions
+  - The local network has 21 nodes cloned from Chain ID 16166 history and is
+    tested without synchronization to other servers. The old chain continues
+    running on a separate server.
+  - The local rescue baseline was Tx 389029 and key block 370374. The first
+    successful test produced Tx 389030 and key block 370375. These heights
+    record historical test milestones.
+  - MainnetChainConfig in params/config.go uses Chain ID 16166. Normal startup
+    also checks the transaction genesis hash when selecting the configuration.
+    Before setting 450000, check compatibility with the chain head and verify
+    startup through a custom genesis or any deployment wrapper.
+  - Use the updated binary on all participating nodes at activation.
+    Acceptance tests cover historical revalidation and synchronization
+    between updated nodes. Mixed versions and synchronization from old
+    binaries are outside acceptance. Mainnet retains its legacy wire fork ID.
+  - Test the rules before, at, and after the fork, as well as existing block
+    reads, historical revalidation, restart, and synchronization. For 450000,
+    check 449999, 450000, and 450001. A live test may use a height around the
+    current Tx head plus three blocks. Copy the current chaindata to a separate
+    directory first. Record results for both the locally rescued database and
+    the pre-rescue history when judging historical compatibility.
+  - Before a production activation, confirm local results, procedures, and the
+    migration deadline. Local rescue addresses, height, roster, and keys
+    belong to the test environment.
+
+S0  Environment and baseline
+
+  S0-1  Verified  Confirmed build/ci.go and internal/build/ in this checkout.
+                  A different environment's missing files do not require
+                  restoration here. S0-3 covers make cypher.
+  S0-2  Verified  Built the rescue-capable node with cgo on linux/amd64 using
+                  Go 1.27.3. The former go.mod specified Go 1.26.2. Arm64
+                  still needs verification.
+  S0-3  Verified  Ran baseline make and direct builds, version, and vet in a
+                  temporary copy. Recorded broad test failures and compared
+                  the results after the changes under the same conditions.
+                  See the change log for the build location and results.
+
+P-1  Builds and existing verification paths
+
+  P-1-M1 Verified  Raised the minimum in go.mod and README to Go 1.27.0.
+                   Both make and direct builds succeeded with Go 1.27.3.
+  P-1-M2 Verified  Updated x/crypto to v0.59.0 and the necessary indirect
+                   dependencies. Migrated release signing to ProtonMail's
+                   OpenPGP implementation. Decrypted older ECDSA and Ed25519
+                   test keystores with the new implementation, and verified
+                   an OpenPGP signature from the new build helper with the
+                   old implementation.
+  P-1-M3 Verified  Moved the memsize compatibility patch and Azure SDK into
+                   third_party and updated the go.mod replacements. Compared
+                   all 33 moved files and checked make and direct builds.
+  P-1-H1 Verified  Limited the SignInfo signature to 128 KiB and its mask to
+                   1 KiB. Tested bounds and signer masks. Scanned all source
+                   Tx headers 0–389029. The largest signature was 32 bytes
+                   and the largest mask three bytes.
+  P-1-H2 Verified  Added a versioned HotStuff Prepare leader signature.
+                   Tested signature checks, old protobuf encoding, and
+                   staged retransmissions. --hotstuff.strictprepare and
+                   --hotstuff.checkleader default to disabled. The corrected
+                   21-node setup finalized Tx and key blocks with
+                   --hotstuff.strictprepare enabled.
+  P-1-H3 Verified  Added checks for the embedded key block's parent, type,
+                   and committee hash before writing its Tx block to the DB.
+                   KeyBlockValidationBlock is unset in the defaults. Of the
+                   source key blocks 1–370374, 370373 matched reconstruction
+                   from the parent roster. Height 131145 differed, so the new
+                   rule is gated by a configured height. Verified activation
+                   and full sync of updated nodes from genesis through Tx 2
+                   on a test chain. A separate historical sync reached
+                   Tx 389029 and key block 370374. The corrected build reopened
+                   that database and read the earlier blocks and head.
+  P-1-H4 Verified  Investigated proofs of possession. crypto/bls provides
+                   GetPop and VerifyPop. Candidate checks in
+                   core/candidate_pool.go and reconfig/keyblock.go use PoW
+                   and roster consistency. They currently omit BLS PoP
+                   verification. HotStuff aggregates the registered public
+                   keys for QC verification. The dual-signature registration
+                   path calls for a BLS PoP and a separate ML-DSA PoP.
+  P-1-H5 Verified  Seed.Read returns an error above 32 bytes. Tested the
+                   boundary and matched the BLS public key for a fixed
+                   Ed25519 seed recorded before the change.
+
+P0  Post-quantum wallets and transport confidentiality
+
+  P0-F1  Verified  Added PQBlock, PQConsensusBlock, PQTxBlock, PQDefaultBlock,
+                   and Tx-height checks. See Current status for the actual
+                   local settings. Startup rejects changes to PQ rules at
+                   or behind the saved head without rewinding the head or
+                   saving the incompatible config. Verified the 450000
+                   boundary, JSON and existing database reads, mainnet's
+                   legacy fork ID, and phased fork IDs on another genesis.
+  P0-F2  Verified  Added pure ML-DSA-44 verification at 0xc0de from PQBlock.
+                   Input order is 0x02, 1-byte context length, context,
+                   1312-byte public key, 2420-byte signature, and a message
+                   of up to 4096 bytes. Verification returns 32-byte one or
+                   zero. Format errors fail the call. Verified selection in
+                   the EVM and tracer at 449999, 450000, and 450001. Local
+                   PQBlock is 390000. See P0-F3 for gas measurements.
+  P0-F3  Verified  Precompile gas is 24000 + 12 × ceil(message length / 32).
+                   Calldata costs an additional 68 gas per nonzero byte.
+  P0-T1  Verified  The RLPx EIP-8 extension combines secp256k1 ECDHE and
+                   ML-KEM-768. In [cph-pq, 1, 1, Data], Data is the 1184-byte
+                   public key for auth and the 1088-byte ciphertext for ack.
+                   Keccak-256 combines the two shared secrets before the
+                   existing RLPx key derivation. Node authentication uses
+                   secp256k1. --p2p.pqrequired or Node.P2P.PQRequired requires
+                   PQ on inbound and outbound connections. Compatibility
+                   mode accepts peers with no PQ field and rejects malformed
+                   fields for the supported version.
+  P0-T2  Verified  rnet/KCP combines ML-KEM-768 and X25519 with AES-256-GCM,
+                   directional keys, frame counters, and header authentication.
+                   BLS authenticates the handshake and binds known committee
+                   peers' routing addresses to their roster keys. --rnet.pq
+                   defaults to enabled. --rnet.pqrequired enforces encryption.
+                   Compatibility mode allows a plaintext reconnect only when
+                   the first reply is completely absent for two seconds.
+                   Failed authentication and incomplete responses are rejected.
+                   P1-D5 adds ML-DSA peer authentication.
+  P0-W1  Verified  contracts/pqwallet includes a reference wallet, CREATE2
+                   factory, ABI, bytecode, and integration tests for signing
+                   and gas payment. Verified 20-byte contract addresses,
+                   ML-DSA-44 authorization, nonces, and replay rejection.
+                   An ECDSA EOA pays gas. README.md documents use and bytecode
+                   regeneration for Istanbul.
+  P0-O1  Verified  The existing metrics system records RLPx and rnet
+                   connections and negotiations, HotStuff timeouts and
+                   proof or signature rejections, Tx and key block heights,
+                   head SignInfo size, and ML-DSA results and gas separately.
+                   See README.md for metrics and collection.
+
+P1  Validator dual signatures
+
+  P1-D1  Verified  account pq-keygen adds an independent ML-DSA-44 key to
+                   an existing Ed25519 validator. The same file stores its
+                   seed in mldsacrypto using scrypt and AES-256-GCM with its
+                   own salt and nonce. Repeating the command returns the
+                   existing public key. Decryption with GetMLDSAKey, export,
+                   and passphrase changes retain both keys.
+  P1-D2  Verified  From pqKeyRegistrationBlock, existing validators can
+                   register ML-DSA-44 public keys in a key block between
+                   committee rotations. The BLS and ML-DSA proofs bind the
+                   transaction genesis, chain ID, and coinbase. RLP arity
+                   stays the same and the updated roster uses pq1:. The PoW
+                   candidate format pq1p: uses the same proof, which is kept
+                   in the key block. Local registration starts at 390000.
+                   README.md documents the IPC procedure.
+  P1-D3  Verified  Prepare votes carry an ML-DSA-44 signature from a
+                   registered key in protobuf field 14. The signature binds
+                   the Tx genesis, chain ID, signing committee's key block,
+                   Tx height, and proposal bytes. Verified PQ signatures are
+                   kept in memory in signer-index order. This step keeps
+                   BLS for finalization, Decide, and block storage.
+  P1-D4  Verified  From pqConsensusBlock, the NewView high QC and Decide
+                   final QC require BLS and ML-DSA-44 over the same signer
+                   mask. Verify a Tx block's v2 QC with the signing committee
+                   selected by its parent. The signed contents include the
+                   embedded key block. Protobuf field 15 carries the
+                   certificate. Earlier Tx blocks retain BLS QC verification.
+                   Verified full sync with the fork configured. Keys must be
+                   registered ahead of the fork. Local PQConsensusBlock is
+                   390020.
+  P1-D5  Verified  --rnet.pqauth enables v2 using registered ML-DSA-44
+                   keys. Encryption combines ML-KEM-768 and X25519 and the
+                   handshake binds the Tx genesis and chain ID. Committee
+                   traffic requires mutual roster authentication. Candidates
+                   without registration can use the encrypted connection
+                   for reachability checks. Restart all members with the flag
+                   after registration. The default is v1.
+
+P2  Native post-quantum transactions and balance migration
+
+  P2-X1  Verified  pqTxBlock accepts native ML-DSA-44 transaction type 0x50.
+                   The signature binds chain ID and transaction contents.
+                   The native PQ account pays the fee. Fixed key and
+                   signature overhead is 277776 gas. A plain transfer costs
+                   298776 gas. The transaction and receipt tries and RPC use
+                   typed bytes. The wire encodes them as byte strings in the
+                   block and peer RLP lists. Legacy RLP and ECDSA execution
+                   stay available. Verified full sync with the fork scheduled.
+                   The activation height in MainnetChainConfig is unset.
+                   See README.md for signing instructions.
+  P2-X2  Verified  Regular ECDSA transfers and Commit 0x51 are allowed from
+                   pqTxBlock until pqDefaultBlock. After the freeze,
+                   Reveal 0x52 is available for commitments filed before the
+                   deadline and matured for the prescribed number of Tx
+                   blocks. The commitment includes a proof signed by the
+                   old key. The PQ destination pays for both transactions.
+                   The rule moves the native balance of the old ECDSA
+                   account once per account. The freeze requires PQ
+                   consensus and an earlier commitment window. Production
+                   freeze height and maturity are open. See README.md.
+  STARK  In review  Public keys and signatures from a real block are
+                   available for prototyping. Select a proof system that
+                   fits the signature field and finality budget.
+
+P3  Default to post-quantum signatures
+
+  P3-Z1  Verified  From pqDefaultBlock, HotStuff votes, Prepare leader
+                   signatures, and finality certificates use ML-DSA-44 only.
+                   The v2 certificate requires a zero-length BLS component
+                   and verifies every selected ML-DSA signature. rnet
+                   requires ML-DSA authentication when the next Tx block
+                   reaches the fork. Nodes with the fork scheduled require
+                   hybrid ML-KEM RLPx handshakes from startup. Historical
+                   BLS and dual signatures, existing EVM verification, and
+                   legacy key proofs for Reveal remain valid under their
+                   applicable rules. RLPx and discovery still use secp256k1
+                   identities. New committee registrations use both BLS and
+                   ML-DSA PoPs. FN-DSA is tracked separately.
+
+P4  Retire classical signature paths for new blocks
+
+  P4     Verified  pqRetireLegacyBlock is a Tx height and is unset by
+                   default. Provision dedicated ML-DSA node identities
+                   beforehand. Starting the cutover build requires TLS 1.3
+                   with ML-KEM-768 and X25519 and mutual ML-DSA
+                   authentication. Discovery exchanges signed endpoints
+                   inside TLS. From activation, candidates use ML-DSA-only
+                   PoPs and legacy Reveal, ecrecover, and BN256 calls are
+                   disabled. Full sync verifies historical processing with
+                   each block's original rules. Confirm the recovery
+                   deadline and contract migration before activation.
+
+Decisions before implementation and activation
+  - Agree on the first fork's features and height, and the activation
+    conditions for P0, P1, P2, and P3.
+  - Plan distribution of the updated binary between storing the fork
+    schedule and activation.
+  - Run ML-DSA verification vectors against the actual distribution binary.
+    The older pinned Go module GOFIPS140=v1.0.0 lacks ML-DSA.
+  - Agree on transport authentication and fallback, committee registration
+    order, and startup requirements.
+
+When the team supplies an activation height
+
+  Confirm which phase the given Tx height starts. It may refer to key
+  registration, mandatory dual signing, native PQ transactions, PQ by
+  default, or retiring legacy authentication. Finalize P1 key registration
+  before dual signing is mandatory. Place P3 after the migration window
+  opened by P2 and leave time for matured commitments to be revealed before P4.
+
+  Use verified commit fdfa482 as the production distribution baseline.
+  Confirm the team's target chain and current head against a running node.
+  The local rescue RPC, test TrustedAddressList, keys, peer lists, and
+  390000-series test heights belong to the rehearsal. Set the approved
+  values in params/config.go, check fork order and compatibility with the
+  saved chain, and run make cypher. Compare the SHA-256 of the deployed
+  executable on every node. Verify the block immediately before activation,
+  the activation block, its successor, and access to earlier history.
+
+  Before P3, verify that each validator can load its registered ML-DSA key.
+  A build with P4 scheduled switches devp2p to PQ transport at startup even
+  before the P4 Tx height. Prepare production nodekey-mldsa files and static,
+  trusted, and bootstrap endpoints for the actual deployment, then coordinate
+  restarts. Confirm which production contracts use ecrecover or BN256 and
+  how they will continue operating or migrate before P4. See README.md for
+  native PQ signing, migration evidence, and deadlines.
+
+  Local rehearsal candidates are P2 at 390060, P3 at 390090, and P4 at
+  390120. Reveal matures in five Tx blocks. The commented values are in
+  params/config.go. Confirm they exceed the current head before using them.
+  At the local P4 cutover, use each instance directory's static-nodes.pq.json
+  as its active static peer configuration. If static-nodes.json already
+  exists, identify the active path and backup location before applying it.
+
+  The STARK fixture is the finalized certificate at Tx 390020. The committee
+  has 21 members, the quorum threshold is 14, and this block has 20 signers.
+  The proof must bind its finality or NewView role, the chain, signing
+  committee, Tx height, signed contents, signer mask, and corresponding
+  public keys. Verify at least the threshold against the published roster
+  without counting a signer twice. The verifier checks the circuit identity
+  and public inputs and rejects missing or altered proofs, proofs from a
+  different view or chain, and proofs below the threshold.
+
+  The real block's ML-DSA certificate is 48403 bytes and the signature field
+  limit is 131072 bytes. In 150 native verifications on this server, the
+  median was 2610 μs and p95 was 3879 μs. RISC Zero's documentation describes
+  a typical succinct STARK of about 200 kB, which exceeds the current limit.
+  Select a smaller proof for the prototype and measure proving time,
+  verification time, and proof size on the same input. A consensus STARK
+  verifier and activation height remain open.
+  https://dev.risczero.com/api/3.0/recursion
+
+  FN-DSA is in scope. NIST lists FIPS 206 as in development. Use the final
+  specification to choose the signature scheme identifier, accepted public
+  key and signature formats, and the domain for each signature role. Plan
+  activation for a build that passes standard vectors and verifies
+  interoperably with another implementation.
+  https://csrc.nist.gov/Projects/post-quantum-cryptography/post-quantum-cryptography-standardization
+  - Agree on the account migration window, fees, freeze, and recovery policy.
+
+Test priorities
+  - Establish the local baseline with the current binary before comparing
+    changes.
+  - For P0, compare precompile behavior before and after activation while
+    verifying that historical data is readable. Verify connections between
+    updated nodes and the main failure cases.
+  - For P1 and later, vary the number of signers among the 21 nodes. Exercise
+    the threshold, restarts, synchronization of lagging nodes, and consistent
+    chain acceptance after committee rotations.
+  - For P2 and P3, verify earlier transactions and the new migration rules
+    together.
+
+P0-F3  Gas measurement and decision
+
+  Environment  linux/amd64, Go 1.27.3, cgo enabled, GOFIPS140=off.
+               AMD EPYC Processor (with IBPB) KVM guest, pinned to vCPU 6.
+               Used GOMAXPROCS=1 and -test.benchtime=5s for three runs per
+               case. Measured each precompile's Run in the same test binary
+               and excluded key and signature preparation.
+
+  Input                              Min / median / max (ns/op)
+  ML-DSA-44, 0-byte message           134349 / 140134 / 193493
+  ML-DSA-44, 32-byte message          130035 / 133298 / 134352
+  ML-DSA-44, 4096-byte message        138252 / 148793 / 151926
+  4096 bytes with 255-byte context    140748 / 141295 / 145948
+  Same input, mismatched signature   146907 / 147571 / 161949
+  4097 bytes, over the input limit    3.123 / 3.174 / 3.247
+  Valid ecrecover                     77312 / 78062 / 78185
+
+  Base fee     Compared the slowest ML-DSA result, 193493 ns, with the
+               fastest ecrecover result, 77312 ns.
+               ceil(3000 × 193493 / 77312 × 1.5) = 11263 gas.
+               Used the preset minimum of 24000 gas. The ML-DSA maximum
+               includes the empty-message case.
+  Variable fee With the same context, the median difference between 32
+               and 4096 bytes was 15495 ns. Applying the same baseline and
+               multiplier to 127 words yields 8 gas per word after rounding
+               up. Used 12 gas per word, or 24012 gas at 32 bytes and
+               25536 gas at 4096 bytes. These measurements are for the
+               amd64 host above. Arm64 measurements are pending.
+  Reproduce    go test -c -o /tmp/cypher-vm.test ./core/vm
+               taskset -c 6 /tmp/cypher-vm.test -test.run='^$' \
+                 -test.bench='^Benchmark(MLDSAVerify44|Ecrecover)$' \
+                 -test.benchtime=5s -test.count=3 -test.cpu=1
+               Raw log /tmp/cypher-p0-f3-20261204/benchmark.log.
+
+P0-T2  rnet/KCP protocol
+
+  An initial header with magic CC FF D1 starts the PQ handshake. CC FF DD is
+  the legacy frame marker. In compatibility mode the pre-read legacy header
+  is returned to the receiving path. HKDF-SHA-256 derives directional
+  AES-256-GCM keys from the shared secrets of ML-KEM-768 and X25519.
+  ClientFinish encrypts the signature length and BLS signature from the plan
+  using GCM. The server replies with an empty encrypted ServerFinish,
+  confirming the keys at both ends. Finish uses counter 0 in each direction
+  and application frames start at 1. The server permits up to 64 concurrent
+  handshakes and the body deadline is five seconds. Peers outside the roster
+  can establish encrypted sessions. In compatibility mode, connections that
+  do not require PQ may fall back to plaintext.
+
+Change log
+  2026-12-04  Verified the local setup. All 21 nodes agreed on the hash of
+              key block 370375. See LOCAL_PQ_TEST_CHANGES.txt for the evidence
+              and restoration steps.
+  2026-12-04  Created this log. Checked build/ci.go, internal/build/,
+              Go 1.27.3, and the Go 1.26.2 setting in go.mod on the server.
+              Recorded the baseline suite under S0-3.
+  2026-12-04  Ran S0-3 and P-1. The logs are in /tmp/cypher-pminus1.mww98yh1/logs.
+              Compared baseline-build.log, baseline-make.log, baseline-vet.log,
+              baseline-test.log, and post-test.log. The broad suites failed
+              in the same five packages before and after the changes
+              (p2p, accounts/keystore, crypto/bech32, crypto/bn256/cloudflare,
+              and crypto/ecc25519). Recorded these as existing failures.
+              See final-focused.log for P-1 results and historical-key-structure.log
+              and historical-signinfo.log for earlier chain scans.
+              The retired vendor tree is at /tmp/cypher-pminus1.mww98yh1/retired-worktree-vendor.
+              The working build is /tmp/cypher-pminus1.mww98yh1/cypher-pminus1.
+              The running 21 nodes and build/bin/cypher still used the setup build at this point.
+  2026-12-04  At the operator's direction, removed mixed-version tests and
+              old-binary synchronization from acceptance. Test mandatory
+              signing and the H3 boundary with 21 updated nodes, and sync
+              historical data to another updated node.
+  2026-12-04  Enabled H3 at Tx 2 on a test chain. All 21 updated nodes with
+              mandatory Prepare signatures finalized Tx 1, Tx 2, and key
+              block 1. An updated peer at Tx 2 initially disconnected an
+              updated peer at genesis during the fork-ID check. Changed
+              core/forkid to evaluate the boundary inclusively, at or above
+              the configured height, matching ID generation. The original
+              TestValidationAtKeyBlockFork failed and passed after the fix.
+              Two fixed nodes connected and fully synced while the source
+              remained at Tx 2.
+              Logs /tmp/cph-p1-live.8o147s/boundary.log and historical.log.
+  2026-12-04  Restarted 21 fixed nodes with new test databases. All nodes
+              finalized the same Tx 1, Tx 2, and key block 1. A separate
+              updated node synced from genesis through Tx 2 and key block 1
+              and matched both hashes.
+              Log /tmp/cph-p1-live.8o147s/fixed21/run.log.
+              Fixed test binary /tmp/cph-p1-live.8o147s/cypher-boundary.
+  2026-12-04  Checked the historical sync in progress at Tx 147166.
+              Source and receiver matched the hashes of Tx 1, 120000, 139978,
+              139979, and 140715 and key blocks 131145 and 131881.
+  2026-12-04  Finished the historical full sync. Passed all four configured
+              committee recovery checkpoints and matched source hashes at
+              Tx 389029 and key block 370374. Reopened the synchronized DB
+              with the fork-ID fix and read earlier blocks.
+              Logs /tmp/cph-p1-live.8o147s/historical.log and
+              /tmp/cph-p1-live.8o147s/historical-readback.log.
+              Stopped the temporary processes. The existing PM2 deployment
+              still used its prior binary.
+  2026-12-04  Verified P0-F1 using 450000 as a test-only setting. A DB at
+              449999 accepted a future schedule. At 450000 or later, startup
+              rejected retroactive activation and changes to an active fork.
+              Opened a temporary copy of the synchronized DB with the updated
+              build. With zero peers, used IPC to read genesis, seven earlier
+              Tx blocks, Tx 389029, and key block 370374. The build, targeted
+              tests, and vet for params and forkid passed.
+              Logs /tmp/cypher-p0-f1.Ad67xOeu/focused-tests.log and
+              /tmp/cypher-p0-f1.Ad67xOeu/history-readback.log.
+              Broader tests exposed existing argument mismatches in
+              eth/gasprice and missing eth/tracers test dependencies.
+  2026-12-04  Verified P0-F2 against all 15 ML-DSA-44 external pure
+              verification vectors in NIST ACVP-Server at commit
+              c719d09ba78c58c8a2083f0967c23fafb2e088bc. Tested the five
+              in-range vectors in the precompile. For the ten over-limit
+              vectors, required an input error and compared Go's verification
+              results. Ran IPC eth_call on two temporary nodes with a separate
+              genesis and Chain ID 16166, with zero peers. Before activation
+              the result was empty. After activation valid signatures returned
+              one and invalid signatures returned zero. Malformed and
+              over-limit calls failed. The existing PM2 nodes stayed on
+              their prior build.
+              Checked the build, focused tests, vet, 15 seconds of fuzzing,
+              and benchmark execution. Missing existing test dependencies
+              prevented the full eth/tracers suite, so ran all tests in
+              tracer_test.go by file, including the tracer boundary test.
+              Logs under /tmp/cypher-p0-f2-vectors/
+              mldsa-tests.log, ipc-smoke.log, focused.log, tracer-suite.log,
+              fuzz.log, and bench-smoke.log.
+  2026-12-04  Verified P0-F3. The measurements set the cost at 24000 gas plus
+              12 gas per 32 bytes of message. Rechecked the activation
+              boundary, gas use, and out-of-gas behavior in the EVM. The
+              build, targeted tests, and vet passed. The bench required
+              neither a live Tx block fork nor a chaindata copy.
+              Logs /tmp/cypher-p0-f3-20261204/tests.log and benchmark.log.
+  2026-12-04  Verified P0-T1. Tested RLPx frames, EIP-8 vectors, malformed PQ
+              fields, and the key difference from legacy in memory and over
+              TCP. Focused tests, race detection, vet, and the node build
+              passed. Loopback-only temporary nodes covered six cases:
+              updated peers in default and strict mode, old and new peers
+              in both directions, and strict-mode rejection in both
+              directions. Compared ETH peer info on both ends and checked
+              CLI and TOML settings. Existing undefined helpers in
+              peer_test.go prevented the full p2p suite from building.
+              Ran the selected files containing the RLPx tests. The
+              existing PM2 nodes and running database were outside this test.
+              Logs /tmp/cypher-p0-t1-20261204/rlpx-local.log,
+              /tmp/cypher-p0-t1-20261204/ipc-smoke.log, and race.log.
+  2026-12-04  Verified P0-T2. Focused builds, tests, vet, and race detection
+              on in-memory connections passed. Tested real KCP encryption,
+              compatibility with the legacy format in both directions,
+              and subsequent connections while an earlier connection waits.
+              Handled the old kcp-go timeout explicitly and confirmed a
+              compatibility reconnect after no response.
+              Tested signed encryption in both directions on 21 temporary
+              nodes with a separate genesis and Chain ID 16166, in strict
+              mode. Finalized Tx 1, Tx 2, and key block 1. Because the
+              pacemaker wait overlapped the test data collection deadline,
+              reopened every temporary DB and verified matching Tx 2 and
+              key block 1 hashes via IPC. Broad vet reported existing
+              unreachable code in reconfig/bftview. The running PM2 nodes
+              and their databases were outside the test.
+              Logs under /tmp/cypher-p0-t2-20261204/
+              committee-smoke.log, committee-readback.log, kcp.log,
+              memory.log, and focused.log.
+  2026-12-04  Verified P0-W1. Used Solidity 0.8.19 (7dd6d404) for Istanbul
+              ABI and bytecode generation. Recompilation matched the
+              artifacts. The in-memory EVM covered the fork boundary,
+              signature binding to chain ID, wallet, nonce, recipient,
+              value, and data, rollback on target failure, and gas payment
+              by an ECDSA relayer. Used the node's actual transaction
+              execution path because the existing SimulatedBackend fails
+              to build due to a core/filters API mismatch.
+              Four temporary nodes with a separate genesis and Chain ID
+              16166 verified factory and wallet deployment, deposits,
+              transfers, and replay rejection. Fixed eth_getTransactionReceipt
+              returning a constant success status. Verified the persisted
+              status both before and after reloading. Legacy state-root
+              receipts retain the existing RPC representation.
+              The build, focused tests, and vet passed. The running PM2
+              nodes and chaindata were outside the test.
+              Logs under /tmp/cypher-p0-w1-20261204/
+              wallet-tests.log, evm-smoke-fixed.log, and receipt-readback.log.
+  2026-12-04  Verified P0-O1 on four temporary nodes with a separate genesis
+              and Chain ID 16166. Finalized through block 4. JSON and
+              Prometheus output showed connection counts, Tx height, a
+              32-byte SignInfo signature with a one-byte mask, and ML-DSA-44
+              execution. Active hybrid RLPx peers dropped from three to two
+              after a disconnect. Four IPC calls recorded one result each
+              for a valid signature, invalid signature, malformed input, and
+              out of gas, with 72960 total precompile gas. Metrics-enabled
+              individual tests covered key block height, timeout and
+              HotStuff rejection counters, and decrement on rnet session
+              closure. RLPx and KCP race tests, node build, and focused tests
+              passed. Broad tests and vet still show existing p2p undefined
+              references, core struct tags and unreachable code, and a
+              metrics Fatalf warning. The existing PM2 nodes, chaindata,
+              and monitoring service were outside the rollout.
+              Logs under /tmp/cypher-p0-o1-20261204/
+              metrics-smoke.log, transport-race.log, metric-counters.log,
+              focused.log, and vet-all.log.
+  2026-12-04  Verified P1-D1. With a temporary keystore and verification
+              binary, added ML-DSA-44 to an existing Ed25519 account. Running
+              it again in another process returned the same 1312-byte
+              public key without rewriting the key file. Verified the BLS
+              public key, wrong-passphrase and ECDSA-account rejection,
+              passphrase changes, export and restore, and signature
+              verification using the decrypted key. Rejected modified
+              ciphertext and nonce, swapping encrypted fields between
+              accounts, and concurrent edits to the same file. Build,
+              focused and race tests, and vet for keystore and CLI passed.
+              Aligned older test arguments and returns with the current
+              API. The full suite still lacks prior keystore fixtures and
+              the local cache lacks the cmd/cypher test Docker dependency.
+              This test was separate from the running deployment.
+              Logs under /tmp/cypher-p1-d1-20261204/
+              cli-smoke.log, focused.log, race-pq.log, keystore.log,
+              keystore-vet.log, cmd-vet.log, and vet.log.
+  2026-12-04  Verified P1-D2 on 21 temporary nodes with a separate genesis
+              and Chain ID 16166. Used the old roster through Tx 1 and
+              registered all 21 keys in one batch at Tx 2 and key block 1.
+              All nodes agreed on Tx 2 and the roster and finalized Tx 3.
+              A new observer synced Tx 1–3, rebuilt the same roster, and
+              read it back after restart. The running deployment was
+              outside the test. Rejected modified PoPs, their reuse on
+              another chain or for another coinbase, duplicate keys, and
+              early registration. Unit tests covered PoW candidate proof
+              verification and roster reconstruction from a finalized
+              block. The node build, focused package tests, and race
+              tests passed.
+              Logs under /tmp/cypher-p1-d2-20261204/
+              registry-smoke21.log, registry-final.log, final-packages.log,
+              race.log, and keystore.log.
+  2026-12-04  Verified P1-D3 on four temporary nodes with a separate genesis
+              and Chain ID 16166. Registered all public keys at Tx 2.
+              Zero PQ votes were sent before registration finalized. At Tx
+              3, each of the two nodes with an ML-DSA private key sent one
+              vote and the leader verified both. The BLS threshold was
+              three. Votes carrying only BLS also contributed, and all four
+              nodes finalized the same block. A new observer synced Tx
+              1–3 and reopened the registered roster after restart.
+              Unit tests covered protobuf field 14, legacy decoding,
+              signature binding to purpose, height, committee and proposal,
+              rejection of the invalid PQ component while allowing BLS
+              finality, ordering against the mask, and copying pending
+              messages. The node build, focused tests, race tests, and
+              targeted vet passed. The running deployment was outside
+              this test.
+              Logs under /tmp/cypher-p1-d3-20261204/
+              pq-vote-smoke2.log, focused.log, race.log, and vet.log.
+  2026-12-04  Verified P1-D4 on 21 temporary nodes with a separate genesis
+              and Chain ID 16166. Kept the 32-byte BLS QC through Tx 2
+              and required dual QCs for finality from Tx 3. Fourteen
+              registered signers produced a 33918-byte QC, and all 21
+              nodes finalized the same block. A new observer synced Tx
+              1–3, rebuilt the roster, and read it after restart. Four
+              temporary nodes used a dual QC at Tx 4 to finalize key
+              block 2 and additional registrations. The observer used
+              full synchronization when configured for fast sync. An IPC
+              RLP import rejected a Tx 3 with modified signatures and
+              accepted the corrected file through Tx 4. Unit tests covered
+              rejection of BLS-only or insufficient signatures, wrong
+              signature purposes or heights, invalid masks, an earlier
+              committee, and modified embedded KeyInfo. The Go build,
+              focused package tests, race tests, and vet passed. This test
+              was separate from the existing PM2 deployment and databases.
+              Logs under /tmp/cypher-p1-d4-20261204/
+              dual-qc-smoke21-final.log, dual-qc-smoke-final.log,
+              focused.log, race.log, and vet.log.
+  2026-12-04  Verified P1-D5 on 21 temporary nodes with a separate genesis
+              and Chain ID 16166. Registered all public keys in Tx 2 over
+              v1 BLS authentication, restarted all nodes with
+              --rnet.pqauth, and finalized Tx 3 under ML-DSA-44
+              authentication. Restarted one node and, after authentication,
+              all 21 finalized the same Tx 4. The v2 run recorded zero
+              legacy or fallback connections on every node. Reproduced
+              finality and reconnection with four nodes. Rejected
+              mismatched registered keys, chain, or dial address, v1
+              connections, and sessions for a key removed from the roster.
+              Real KCP allowed an unregistered candidate's reachability
+              check and rejected its committee messages. The existing
+              PM2 nodes and chaindata were outside the rollout. The
+              build, focused tests, rnet and reconfig race tests, and vet
+              passed. See README.md for cutover.
+              Logs under /tmp/cypher-p1-d5-20261204/
+              rnet-auth-smoke21-final.log, rnet-auth-smoke-final.log,
+              focused-final.log, transport-race-final.log, and vet-final.log.
+  2026-12-04  Verified P2-X1 on 21 temporary nodes with a separate genesis
+              and Chain ID 16166. Finalized ECDSA transactions through
+              Tx 3 and accepted typed ML-DSA-44 transactions from Tx 4.
+              Submitted signatures from a separate implementation through
+              eth_sendRawTransaction. Verified a 298776-gas transfer,
+              contract creation, the next nonce, and ECDSA transactions
+              after activation. Rejected the wrong chain ID, altered
+              signatures, and a one-gas deficit. Compared RPC JSON, raw
+              transactions, and typed receipts. A separate observer
+              fully synced and read identical balances and transactions
+              after restart. Reproduced on four nodes.
+              Unit tests verified RLP and trie encodings, signature
+              binding, fees and nonces, size limits, and removal of
+              pending and queued transactions on a rewind before the fork.
+              Build, focused package tests, and race tests passed.
+              The core/types vet output contained two pre-existing
+              KeyBlockBody struct-tag warnings. Vet passed for the selected
+              RPC and database packages. This test was separate from the
+              running deployment and its binary.
+              Logs under /tmp/cypher-p2-x1-20261204/
+              native-tx-smoke21-final.log, native-tx-smoke-final.log,
+              focused-final.log, race-final.log, and vet.log.
+  2026-12-05  Verified P2-X2 on 21-node and four-node temporary networks
+              with a separate genesis and Chain ID 16166. Recorded a
+              Commit in Tx 4, froze ordinary ECDSA spending and Commit at
+              Tx 6, and finalized Reveal in Tx 7 after three Tx blocks
+              of maturity. Moved the old account's full balance to the PQ
+              signer once and charged the PQ account. Rejected late
+              commits, immature or unregistered reveals, and duplicate
+              migrations. A fully synchronized observer read the typed
+              receipts, migration flag, and both balances after restart.
+              Unit tests checked ECDSA proof binding, the inability to
+              reproduce the signed commitment from the public key alone,
+              isolation between identical commitments submitted by
+              different PQ accounts, maturity and fork compatibility,
+              and pool cutover and rewind. The old account's nonce
+              is preserved. The build, focused tests, race tests, and
+              targeted vet passed. The running PM2 nodes, chaindata, and
+              installed binary were outside this test.
+              Logs under /tmp/cypher-p2-x2-20261205/
+              migration-smoke21.log, migration-smoke.log,
+              migration-unit.log, focused-final.log, and race-final.log.
+  2026-12-05  Verified P3-Z1 on 21 temporary nodes with a separate genesis
+              and Chain ID 16166. All nodes agreed on BLS certificates
+              at Tx 1–2, dual certificates at Tx 3–5, and ML-DSA-only
+              certificates at Tx 6–7. rnet reconnected with ML-DSA
+              authentication from Tx 6 without a node restart. All
+              peers negotiated hybrid ML-KEM on RLPx without the manual
+              strict flag. Exercised Commit and Reveal. A new observer
+              synced all blocks and read the same history and migration
+              result after restart. Unit tests rejected early PQ-only
+              certificates, legacy certificates after the fork,
+              tampered Prepare messages, and legacy rnet sessions.
+              Production settings and the running PM2 deployment,
+              chaindata, and binary were outside this test.
+              Logs under /tmp/cypher-p3-z1-20261205/
+              smoke21-final-build.log, p3-final-unit.log, focused-final.log,
+              race-final.log, rlpx-final.log, and vet.log.
+  2026-12-05  Verified P4 on 21 temporary nodes with a separate genesis and
+              Chain ID 16166. Provisioned individual PQ node identities
+              via IPC while using legacy RLPx. After Tx 7, scheduled a
+              future P4 and restarted all nodes with the same databases.
+              They authenticated with the provisioned identities.
+              Replayed the legacy precompile call from Tx 8 and
+              rejected the same call and Reveal from Tx 9. Regular PQ
+              transactions finalized. A new observer fully synced and
+              verified the same history and balances after restart.
+              Verified ML-DSA candidate proofs on both sides of the
+              boundary and rebuilt the new roster from its key block.
+              A three-node test found a peer missing from the static
+              list through a signed endpoint. Production activation
+              heights remain open. Targeted regression and race tests
+              passed. Test transport by selected files because the
+              existing node tests lack the plugin package and p2p tests
+              reference undefined helpers. Static checks passed apart
+              from the existing unreachable-code warning. The running
+              deployment and its binary were outside this test.
+              Logs under /tmp/cypher-retire-legacy-20261205/
+              smoke21-verified.log, race-verified.log, and vet-scoped.log.
+  2026-12-05  Verified an updated binary on the existing 21 PM2 test
+              nodes. Used the existing Chain ID and network ID 16166
+              databases. Confirmed backup heads Tx 389341 and key block
+              370686 and the Tx genesis via each IPC endpoint. Saved
+              the old executable as build/bin/cypher-pre-pq-test-20261205.
+              Built with make cypher. Eleven focused regressions passed.
+              Resumed mining and matched new block hashes on all 21 nodes.
+              Tx 389342 0xa118e571c3d15fd177ab87408f7fc397402b2edb5897cf91d9f3860d9af5a013
+              Key 370687 0x2f3283f4a7b3b4942ecdef06b8f0765a17ba008c77523e374c13e744e959a622
+              Observed 208 local P2P connections and zero external
+              connections. All nodes reported rnet PQ key exchange.
+              Chain PQ fork heights were still unset at this point.
+              Stopped-chain backup /root/cypher-chain-backup-20261205T080645Z.
+              Verification logs /tmp/cypher-candidate-verification.8TZMgL.
+  2026-12-05  Deployed the Tx 390000 schedule to the existing 21 PM2 test
+              nodes. Set PQBlock and PQKeyRegistrationBlock to 390000
+              in MainnetChainConfig in a temporary build copy and ran
+              make cypher. The test schedule patch is
+              /tmp/cypher-pq390000.miNqfi/test-fork.patch.
+              PQConsensusBlock, PQTxBlock, PQDefaultBlock, and
+              PQRetireLegacyBlock remained unset at this stage.
+              Copied node 0's chaindata while it was stopped and compared
+              every file. Data backup
+              /root/cypher-chain-backup-pre390000-20261205T082603Z.
+              Binary backup build/bin/cypher-before-390000-schedule.
+              Stored separate encrypted ML-DSA-44 keys in all 21 existing
+              test keystores. Staged the 21 public proofs for proposal on
+              every node. After a process restart, restage the public
+              proofs from public-validator-proofs.json.
+              Rechecked pre-stop Tx 389344 and key block 370689 on every
+              updated node, and confirmed over IPC that the precompile
+              was disabled at Tx 389344. Ran EVM boundary tests for
+              389999, 390000, and 390001. The live
+              cypher-pq-390000-verify.service monitors the same heights
+              and validator registration, with logs under
+              /tmp/cypher-pq390000.miNqfi.
+              After restart, all 21 nodes agreed on Tx 389345 and key
+              block 370690.
+              Tx 0x2e4d38189504439029c9474682c820f18bf32b49ccad202a3eebe4e7a7a6af4e
+              Key 0x9a34df07aaa4d1dc035ca7c6ce49895dee954fc9166f79d82dad0c341d2aee45
+  2026-12-05  Verified the live Tx 390000 fork with the existing 21 nodes.
+              Confirmed 651 self-transfers from a test ECDSA account
+              one at a time and stopped sending at Tx 389999. Total fee
+              0.013671 CPH. Precompile 0xc0de was inactive at Tx 389999.
+              At 390000 and 390001 it accepted valid ML-DSA signatures
+              and rejected invalid ones consistently on all nodes.
+              Tx 390000 0xf2dabcff12b878d75504797393b15f3bc496c083b578eeaedde0563f278fffa3
+              Key 370694 0x0df83938d49d14a0d0c9dc46f47f9bef84304202374e01fabb08a36e69e15f89
+              All 21 validators registered their keys in that key block.
+              Tx 390001 0xc463963505d4d97fa9336f9e8924ed2d98ced4abd87899dbcd319397f8885495
+              All nodes reread pre-test Tx 389344 and the first self-transfer's
+              receipt. All 21 stayed online with zero external P2P
+              connections. Mandatory dual QCs and later forks were unset.
+              Verification /tmp/cypher-pq390000.miNqfi/manual-fork-verification.json.
+              Fees and submissions /tmp/cypher-tx390000.euxhJi/tx-summary.json
+              and transactions.jsonl.
+  2026-12-05  Used /root/cypher itself as the test working directory.
+              Saved PQBlock and PQKeyRegistrationBlock at 390000 in
+              MainnetChainConfig, params/config.go. Running make cypher
+              there uses the same fork configuration as the running build.
+  2026-12-05  Deployed and verified mandatory P1 dual signatures in
+              /root/cypher. Set PQConsensusBlock to 390020 in
+              params/config.go and ran make cypher from that directory.
+              Stopped-chain backup /root/cypher-chain-backup-pre390020-20261205T091027Z.
+              Previous executable build/bin/cypher-before-390020.
+              All 21 nodes read existing history and resumed mining.
+              Confirmed each loaded key matched its registered public key.
+              Confirmed 14 self-transfers through Tx 390021 for a total
+              fee of 0.000294 CPH.
+              Tx 390019 BLS 0x1a55f0a0653b2888303b5d74235f46a932a6ec4bfce808b22aba8bfc393eacf6
+              Tx 390020 BLS+ML-DSA-44 0xb11228c5d77d8e1b141d1ad71d71088d94a8ce3a4a2944055a8faddc4efa909b
+              Tx 390021 BLS+ML-DSA-44 0x1b1280716831181689a41377dfa2f9f9cc8d8a35df06d482581c8d9aa288fd0e
+              Both dual QCs had 20 signers and a 48438-byte signature
+              field. Retrieved real block certificates from all 21 nodes
+              and verified them again with published committee keys.
+              The verifier rejected modified BLS or ML-DSA signatures
+              and a missing ML-DSA component.
+              Result /tmp/cypher-pq390020.b9RFkE/verified-boundary.json.

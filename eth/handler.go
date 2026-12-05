@@ -194,7 +194,13 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 		observedHead:  blockchain.CurrentBlock().NumberU64(),
 	}
 
-	if mode == downloader.FullSync {
+	if config.PQConsensusBlock != nil || config.PQTxBlock != nil {
+		// Receipt-only sync cannot reconstruct the signing committee at each
+		// embedded key-block transition or verify the full proposal bytes.
+		if mode != downloader.FullSync {
+			log.Warn("Switch sync mode to full sync for PQ consensus or transactions")
+		}
+	} else if mode == downloader.FullSync {
 		// The database seems empty as the current block is the genesis. Yet the fast
 		// block is ahead, so fast sync was enabled for this node at a certain point.
 		// The scenarios where this can happen is

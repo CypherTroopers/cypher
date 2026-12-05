@@ -37,6 +37,7 @@ var errMissingPrefix = errors.New("missing 'enr:' prefix for base64-encoded reco
 type Node struct {
 	r  enr.Record
 	id ID
+	pq bool
 }
 
 // New wraps a node record. The record must be valid according to the given
@@ -63,6 +64,9 @@ func MustParse(rawurl string) *Node {
 
 // Parse decodes and verifies a base64-encoded node record.
 func Parse(validSchemes enr.IdentityScheme, input string) (*Node, error) {
+	if strings.HasPrefix(input, "pqenode://") {
+		return parsePQEndpoint(input)
+	}
 	if strings.HasPrefix(input, "enode://") {
 		return ParseV4(input)
 	}
@@ -165,6 +169,9 @@ func (n *Node) ValidateComplete() error {
 
 // String returns the text representation of the record.
 func (n *Node) String() string {
+	if n.pq {
+		return n.URLv4()
+	}
 	if isNewV4(n) {
 		return n.URLv4() // backwards-compatibility glue for NewV4 nodes
 	}

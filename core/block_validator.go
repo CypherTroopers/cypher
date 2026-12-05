@@ -23,11 +23,14 @@ import (
 	"github.com/cypherium/cypher/core/state"
 	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/crypto/bls"
+	"github.com/cypherium/cypher/metrics"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/reconfig/hotstuff"
 	"github.com/cypherium/cypher/trie"
 )
+
+var invalidBlockSignature = metrics.NewRegisteredCounter("chain/validation/signature/invalid", nil)
 
 // BlockValidator is responsible for validating block headers, uncles and
 // processed state.
@@ -53,6 +56,9 @@ func NewBlockValidator(config *params.ChainConfig, blockchain *BlockChain, engin
 // header's transaction and uncle roots. The headers are assumed to be already
 // validated at this point.
 func (v *BlockValidator) ValidateBody(block *types.Block) error {
+	if err := validateBlockTxTypes(v.config, block); err != nil {
+		return err
+	}
 	mainnet := params.IsCypheriumMainnet(v.config, v.bc.Genesis().Hash())
 	if mainnet && params.IsBadBlock(block.NumberU64(), block.Hash()) {
 		return fmt.Errorf("transaction root hash mismatch: number:%x, has:%x", params.BadBlockNumber, params.BadBlockHash)
@@ -110,6 +116,16 @@ func (v *BlockValidator) ValidateBody(block *types.Block) error {
 		return consensus.ErrPrunedAncestor
 	}
 
+	return nil
+}
+
+func validateBlockTxTypes(config *params.ChainConfig, block *types.Block) error {
+	number := block.Number()
+	for _, tx := range block.Transactions() {
+		if err := types.CheckTransactionType(config, number, tx.Type()); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -181,6 +197,17 @@ func CalcGasLimit(parent *types.Block, gasFloor, gasCeil uint64) uint64 {
 }
 
 func (v *BlockValidator) VerifySignature(block *types.Block) error {
+	if v.config.IsPQConsensus(block.Number()) {
+		return v.verifyPQSignature(block)
+	}
+	if _, _, err := hotstuff.DecodeDualQC(block.SignInfo().Signature); err == nil {
+		invalidBlockSignature.Inc(1)
+		return types.ErrInvalidSignature
+	}
+	if _, err := hotstuff.DecodePQOnlyQC(block.SignInfo().Signature); err == nil {
+		invalidBlockSignature.Inc(1)
+		return types.ErrInvalidSignature
+	}
 	//TxHash  verify
 	resolved, err := v.resolveHistoricalCommittee(block)
 	if err != nil {
@@ -215,10 +242,93 @@ func (v *BlockValidator) VerifySignature(block *types.Block) error {
 	}
 
 	if !hotstuff.VerifySignature(si.Signature, si.Exceptions, buf, pubs, hotstuff.CalcThreshold(len(pubs))) {
+		invalidBlockSignature.Inc(1)
 		return types.ErrInvalidSignature
 	}
 	if err := installHistoricalCommittee(resolved); err != nil {
 		return err
+	}
+	return nil
+}
+
+func (v *BlockValidator) verifyPQSignature(block *types.Block) error {
+	height := block.NumberU64()
+	info := block.SignInfo()
+	pqOnly := v.config.IsPQDefault(block.Number())
+	var blsSig, pqQC []byte
+	var err error
+	if pqOnly {
+		pqQC, err = hotstuff.DecodePQOnlyQC(info.Signature)
+	} else {
+		blsSig, pqQC, err = hotstuff.DecodeDualQC(info.Signature)
+	}
+	if err != nil || height == 0 {
+		invalidBlockSignature.Inc(1)
+		return types.ErrInvalidSignature
+	}
+	parent := v.bc.GetHeader(block.ParentHash(), height-1)
+	if parent == nil {
+		return types.ErrUnknownAncestor
+	}
+
+	// Select the signing roster from the parent transaction block. A key
+	// block embedded in the current proposal takes effect for its successor.
+	kbc := v.bc.keyBlockChain
+	keyHash := parent.KeyHash
+	if height == 1 {
+		keyHash = kbc.Genesis().Hash()
+	} else if parent.BlockType == types.Key_Block {
+		keyBlock := types.DecodeToKeyBlock(parent.KeyInfo)
+		if keyBlock == nil {
+			return types.ErrInvalidCommittee
+		}
+		keyHash = keyBlock.Hash()
+	}
+	if block.KeyHash() != keyHash {
+		return fmt.Errorf("%w: signing committee differs from parent block", types.ErrInvalidSignature)
+	}
+	keyBlock := kbc.GetBlockByHash(keyHash)
+	if keyBlock == nil {
+		return types.ErrUnknownAncestor
+	}
+	roster := bftview.LoadMember(keyBlock.NumberU64(), keyHash, false)
+	if roster == nil {
+		return types.ErrInvalidCommittee
+	}
+	keys := make(map[string][]byte, len(roster.List))
+	for _, member := range roster.List {
+		if member == nil {
+			return types.ErrInvalidCommittee
+		}
+		blsKey, pqKey, err := bftview.ParseMemberKey(member.Public)
+		if err != nil {
+			return types.ErrInvalidCommittee
+		}
+		if len(pqKey) != 0 {
+			keys[string(blsKey)] = pqKey
+		}
+	}
+	if roster.RlpHash() != keyBlock.CommitteeHash() {
+		return types.ErrInvalidCommittee
+	}
+	committee := &hotstuff.PQVoteCommittee{
+		Domain:     hotstuff.NewPQVoteDomain(v.bc.Genesis().Hash(), v.config.ChainID, keyHash),
+		PublicKeys: keys,
+	}
+	state := block.CopyOrg().EncodeToBytes()
+	if state == nil {
+		return types.ErrEncodeRLP
+	}
+	group := roster.ToBlsPublicKeysUncached()
+	var valid bool
+	if pqOnly {
+		valid = hotstuff.VerifyPQOnlyQC(pqQC, info.Exceptions, state, group, committee, height, hotstuff.PQVoteTContext)
+	} else {
+		valid = hotstuff.VerifyDualQC(blsSig, pqQC, info.Exceptions, state, group, committee, height, hotstuff.PQVoteTContext)
+	}
+	if !valid {
+		invalidBlockSignature.Inc(1)
+		return types.ErrInvalidSignature
 	}
 	return nil
 }

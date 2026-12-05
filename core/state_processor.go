@@ -17,6 +17,8 @@
 package core
 
 import (
+	"fmt"
+
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/consensus"
 	"github.com/cypherium/cypher/consensus/misc"
@@ -91,9 +93,23 @@ func (p *StateProcessor) Process(block *types.Block, statedb *state.StateDB, cfg
 // for the transaction, gas used and an error if the transaction failed,
 // indicating the block was invalid.
 func ApplyTransaction(config *params.ChainConfig, bc ChainContext, author *common.Address, gp *GasPool, statedb *state.StateDB, header *types.Header, tx *types.Transaction, usedGas *uint64, cfg vm.Config) (*types.Receipt, error) {
-	msg, err := tx.AsMessage(types.MakeSignerAutoJudgement(config, header.Number, tx.V()))
+	if err := types.CheckTransactionType(config, header.Number, tx.Type()); err != nil {
+		return nil, err
+	}
+	msg, err := tx.AsMessage(types.MakeSignerForTransaction(config, header.Number, tx))
 	if err != nil {
 		return nil, err
+	}
+	if tx.Type() == types.PQRevealTxType {
+		if chain, ok := bc.(*BlockChain); ok && params.IsCypheriumMainnet(config, chain.Genesis().Hash()) {
+			source, err := types.PQMigrationSource(msg.Data())
+			if err != nil {
+				return nil, err
+			}
+			if params.IsBlackAddressFromActive(source, header.Number.Uint64()) {
+				return nil, fmt.Errorf("block %d contains a migration from banned address %s", header.Number, source)
+			}
+		}
 	}
 	log.Info("ApplyTransaction", "msg.from", msg.From(), "msg.To()", msg.To())
 	// Create a new context to be used in the EVM environment
@@ -118,6 +134,7 @@ func ApplyTransaction(config *params.ChainConfig, bc ChainContext, author *commo
 	// Create a new receipt for the transaction, storing the intermediate root and gas used by the tx
 	// based on the eip phase, we're passing whether the root touch-delete accounts.
 	receipt := types.NewReceipt(root, result.Failed(), *usedGas)
+	receipt.Type = tx.Type()
 	receipt.TxHash = tx.Hash()
 	receipt.GasUsed = result.UsedGas
 	// if the transaction created a contract, store the creation address in the receipt.

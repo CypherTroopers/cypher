@@ -1,6 +1,7 @@
 package reconfig
 
 import (
+	"crypto/mldsa"
 	"net"
 	"sync"
 	"time"
@@ -151,14 +152,19 @@ func (backend *ReconfigBackend) Stop() error {
 	return nil
 }
 
-//------------------------------------------------------------------
-func (backend *ReconfigBackend) MinerStart(config *common.NodeConfig) error {
-	if err := backend.service.start(config); err != nil {
+// ------------------------------------------------------------------
+func (backend *ReconfigBackend) MinerStart(config *common.NodeConfig, pqKey *mldsa.PrivateKey) error {
+	if err := backend.service.start(config, pqKey); err != nil {
 		log.Error("reconfig start failed", "error", err)
 		return err
 	}
 	log.Info("reconfig start")
 	return nil
+}
+
+// StagePQKeys queues public proofs for this node's next turn as proposer.
+func (backend *ReconfigBackend) StagePQKeys(proofs []string) error {
+	return backend.service.keyService.stagePQKeys(proofs)
 }
 
 func (backend *ReconfigBackend) MinerStop() error {
@@ -167,7 +173,7 @@ func (backend *ReconfigBackend) MinerStop() error {
 	return nil
 }
 
-//ReconfigIsRunning call by api
+// ReconfigIsRunning call by api
 func (backend *ReconfigBackend) ServiceIsRunning() bool {
 	return backend.service.isRunning()
 }

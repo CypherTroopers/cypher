@@ -23,8 +23,8 @@ import (
 	"github.com/cypherium/cypher/ethdb"
 	"github.com/cypherium/cypher/event"
 	"github.com/cypherium/cypher/log"
-	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/params"
+	"github.com/cypherium/cypher/reconfig/bftview"
 )
 
 var (
@@ -170,10 +170,10 @@ func (t *candidateLookup) Add(c *types.Candidate) bool {
 
 		nonTrustedCount := 0
 		for _, member := range currentCommittee.List {
-            coinbaseAddr := common.HexToAddress(member.CoinBase)
-            if !trustedCoinbases[coinbaseAddr] {
-                nonTrustedCount++
-            }
+			coinbaseAddr := common.HexToAddress(member.CoinBase)
+			if !trustedCoinbases[coinbaseAddr] {
+				nonTrustedCount++
+			}
 		}
 
 		if nonTrustedCount >= params.NonTrustedCountThresold {
@@ -182,7 +182,7 @@ func (t *candidateLookup) Add(c *types.Candidate) bool {
 			return true
 		}
 	}
-	
+
 	if _, ok := t.all[c.Hash()]; ok {
 		return true // already exists
 	}
@@ -400,6 +400,9 @@ func (cp *CandidatePool) Content() []*types.Candidate {
 }
 
 func (cp *CandidatePool) AddLocal(candidate *types.Candidate) error {
+	if err := cp.validateCandidateKey(candidate); err != nil {
+		return err
+	}
 	keyHeadNumber := cp.backend.KeyBlockChain().CurrentBlock().Number()
 	if keyHeadNumber.Cmp(candidate.KeyCandidate.Number) >= 0 {
 		log.Warn("Discard local candidate: number too low",
@@ -427,7 +430,19 @@ func (cp *CandidatePool) SubscribeNewCandidatePoolEvent(ch chan<- *types.Candida
 	return cp.scope.Track(cp.feed.Subscribe(ch))
 }
 
+func (cp *CandidatePool) validateCandidateKey(candidate *types.Candidate) error {
+	if candidate == nil || candidate.KeyCandidate == nil || candidate.KeyCandidate.Number == nil {
+		return errors.New("invalid candidate")
+	}
+	bc := cp.backend.BlockChain()
+	height := new(big.Int).Add(bc.CurrentBlock().Number(), common.Big1)
+	return bftview.ValidateCandidateKey(bc.Config(), height, bc.PQKeyDomain(), candidate.PubKey, candidate.Coinbase)
+}
+
 func (cp *CandidatePool) verify(candidate *types.Candidate) error {
+	if err := cp.validateCandidateKey(candidate); err != nil {
+		return err
+	}
 	err := cp.backend.Engine().VerifyCandidate(cp.backend.KeyBlockChain(), candidate)
 	if err != nil {
 		return ErrCandidatePowVerificationFail

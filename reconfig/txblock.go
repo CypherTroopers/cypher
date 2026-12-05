@@ -34,6 +34,7 @@ import (
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/reconfig/bftview"
+	"github.com/cypherium/cypher/reconfig/hotstuff"
 	"github.com/cypherium/cypher/trie"
 )
 
@@ -216,7 +217,7 @@ func (txS *txService) verifyTxBlock(txblock *types.Block) error {
 }
 
 // New txBlock done, when consensus agreement completed
-func (txS *txService) decideNewBlock(block *types.Block, sig []byte, mask []byte) error {
+func (txS *txService) decideNewBlock(block *types.Block, sig, mask, pqQC []byte) error {
 	if block == nil {
 		return fmt.Errorf("cannot decide nil block")
 	}
@@ -224,6 +225,20 @@ func (txS *txService) decideNewBlock(block *types.Block, sig []byte, mask []byte
 	bc := txS.bc
 	if bc.HasBlockAndState(block.Hash(), block.NumberU64()) {
 		return nil
+	}
+	if bc.Config().IsPQConsensus(block.Number()) {
+		var err error
+		if bc.Config().IsPQDefault(block.Number()) {
+			if len(sig) != 0 {
+				return hotstuff.ErrInvalidPQQC
+			}
+			sig, err = hotstuff.EncodePQOnlyQC(pqQC)
+		} else {
+			sig, err = hotstuff.EncodeDualQC(sig, pqQC)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	block.SetSignature(sig, mask)
 	//	log.Info("decideNewBlock", "extra", block.Extra())
@@ -237,7 +252,7 @@ func (txS *txService) decideNewBlock(block *types.Block, sig []byte, mask []byte
 	return nil
 }
 
-//-----------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------
 func (txS *txService) procBlockDone(newBlock *types.Block) {
 	log.Info("chainBlockEvent...", "number", newBlock.NumberU64())
 	txS.txPool.RemoveBatch(newBlock.Transactions())

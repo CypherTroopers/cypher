@@ -60,6 +60,33 @@ type privateAdminAPI struct {
 	node *Node // Node interfaced by this API
 }
 
+// PreparePQPeer provisions a persistent node identity and returns its dial URL.
+// The node continues to use its currently configured transport.
+func (api *privateAdminAPI) PreparePQPeer(ctx context.Context) (string, error) {
+	if !rpc.IsUnixIPC(ctx) {
+		return "", fmt.Errorf("preparing a PQ peer requires Unix IPC")
+	}
+	n := api.node
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	if n.state != runningState {
+		return "", ErrNodeStopped
+	}
+	local := n.server.Self()
+	if local.TCP() == 0 || local.IP() == nil || local.IP().IsUnspecified() {
+		return "", fmt.Errorf("PQ peer provisioning requires an advertised TCP endpoint")
+	}
+	path := n.config.ResolvePath("nodekey-mldsa")
+	if path == "" {
+		return "", fmt.Errorf("PQ peer provisioning requires a persistent data directory")
+	}
+	key, err := loadPQNodeKey(path)
+	if err != nil {
+		return "", err
+	}
+	return enode.NewPQEndpoint(p2p.PQNodeID(key.PublicKey()), local.IP(), local.TCP()).String(), nil
+}
+
 // AddPeer requests connecting to a remote node, and also maintaining the new
 // connection at all times, even reconnecting if it is lost.
 func (api *privateAdminAPI) AddPeer(url string) (bool, error) {
@@ -72,6 +99,9 @@ func (api *privateAdminAPI) AddPeer(url string) (bool, error) {
 	node, err := enode.Parse(enode.ValidSchemes, url)
 	if err != nil {
 		return false, fmt.Errorf("invalid enode: %v", err)
+	}
+	if node.IsPQEndpoint() != (server.PQTransport != nil) {
+		return false, fmt.Errorf("peer endpoint does not match the node's transport")
 	}
 	server.AddPeer(node)
 	return true, nil
@@ -103,6 +133,9 @@ func (api *privateAdminAPI) AddTrustedPeer(url string) (bool, error) {
 	node, err := enode.Parse(enode.ValidSchemes, url)
 	if err != nil {
 		return false, fmt.Errorf("invalid enode: %v", err)
+	}
+	if node.IsPQEndpoint() != (server.PQTransport != nil) {
+		return false, fmt.Errorf("peer endpoint does not match the node's transport")
 	}
 	server.AddTrustedPeer(node)
 	return true, nil

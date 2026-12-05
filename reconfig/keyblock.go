@@ -18,10 +18,13 @@
 package reconfig
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,6 +42,8 @@ type keyService struct {
 	s               serviceI
 	muBestCandidate sync.Mutex
 	bestCandidate   *types.Candidate
+	pqMu            sync.Mutex
+	pqProofs        []string
 	candidatepool   *core.CandidatePool
 	bc              *core.BlockChain
 	kbc             *core.KeyBlockChain
@@ -69,7 +74,21 @@ func (keyS *keyService) verifyKeyBlock(keyblock *types.KeyBlock, bestCandi *type
 	if err := verifyKeyBlockLeaderForCommittee(prepareView, prepareCommittee, keyblock.LeaderPubKey()); err != nil {
 		return err
 	}
-	if keyblock.LeaderPubKey() == bftview.GetServerInfo(bftview.PublicKey) {
+	if keyblock.BlockType() == types.PQKeyRegistration {
+		if bestCandi != nil || keyblock.NumberU64() != kbc.CurrentBlockN()+1 || keyblock.ParentHash() != kbc.CurrentBlock().Hash() {
+			return fmt.Errorf("invalid parent or candidate for PQ registration key block")
+		}
+		committee, err := prepareCommittee.PQRegistrationCommittee(keyblock, nil)
+		if err != nil {
+			return err
+		}
+		if !committee.Store(keyblock) {
+			return fmt.Errorf("cannot store PQ registration committee")
+		}
+		keyS.s.syncCommittee(committee, keyblock)
+		return nil
+	}
+	if bftview.LegacyBLSKey(keyblock.LeaderPubKey()) == bftview.GetServerInfo(bftview.PublicKey) {
 		curKeyblock := kbc.CurrentBlock()
 		if keyblock.NumberU64() != curKeyblock.NumberU64()+1 {
 			return fmt.Errorf("verifyKeyBlock,number is not %d", curKeyblock.NumberU64()+1)
@@ -83,6 +102,9 @@ func (keyS *keyService) verifyKeyBlock(keyblock *types.KeyBlock, bestCandi *type
 
 	var newNode *common.Cnode
 	if keyblock.HasNewNode() {
+		if bestCandi == nil || bestCandi.KeyCandidate == nil {
+			return fmt.Errorf("keyblock verify failed, missing best candidate")
+		}
 		newNode = &common.Cnode{
 			Address:  net.IP(bestCandi.IP).String() + ":" + strconv.Itoa(bestCandi.Port),
 			CoinBase: keyblock.InAddress(),
@@ -170,7 +192,7 @@ func (keyS *keyService) verifyKeyBlock(keyblock *types.KeyBlock, bestCandi *type
 		}
 		outAddress := keyblock.OutAddress(0)
 		isBadAddress := false
-		if outAddress[0] == '*' {
+		if strings.HasPrefix(outAddress, "*") {
 			outAddress = outAddress[1:]
 			isBadAddress = true
 		}
@@ -188,7 +210,15 @@ func (keyS *keyService) verifyKeyBlock(keyblock *types.KeyBlock, bestCandi *type
 	if mb.Leader().CoinBase != keyblock.LeaderAddress() || mb.Leader().Public != keyblock.LeaderPubKey() {
 		return fmt.Errorf("keyblock verify failed, leader is not correct")
 	}
-	if mb.In().CoinBase != keyblock.InAddress() || mb.In().Public != keyblock.InPubKey() {
+	incomingKey := keyblock.InPubKey()
+	if keyblock.HasNewNode() {
+		var err error
+		incomingKey, err = bftview.CandidateMemberKey(incomingKey)
+		if err != nil {
+			return err
+		}
+	}
+	if mb.In().CoinBase != keyblock.InAddress() || mb.In().Public != incomingKey {
 		return fmt.Errorf("keyblock verify failed, in is not correct")
 	}
 	if bftview.InRescueMode(keyblock.NumberU64(), keyblock.Hash()) {
@@ -226,6 +256,78 @@ func verifyKeyBlockLeaderIndex(prepareView *bftview.View, keyBlockLeaderIndex in
 		return fmt.Errorf("verifyKeyBlock,leaderindex(%d) error, nowIndex:%d", prepareView.LeaderIndex, keyBlockLeaderIndex)
 	}
 	return nil
+}
+
+// stagePQKeys validates a complete batch before replacing this proposer's
+// pending registrations. The canonical roster changes only after finalization.
+func (keyS *keyService) stagePQKeys(proofs []string) error {
+	height := new(big.Int).Add(keyS.bc.CurrentBlock().Number(), common.Big1)
+	if keyS.config.IsPQRetireLegacy(height) {
+		return errors.New("legacy validator key registration is closed")
+	}
+	batch, err := bftview.EncodePQRegistrations(proofs)
+	if err != nil {
+		return err
+	}
+	parent := bftview.GetCurrentMember()
+	if parent == nil {
+		return fmt.Errorf("current committee unavailable")
+	}
+	domain := keyS.bc.PQKeyDomain()
+	if _, err := parent.ApplyPQRegistrations(batch, &domain); err != nil {
+		return err
+	}
+	keyS.pqMu.Lock()
+	keyS.pqProofs = append([]string(nil), proofs...)
+	keyS.pqMu.Unlock()
+	return nil
+}
+
+func (keyS *keyService) tryProposalPQRegistration(leaderIndex uint) (*types.KeyBlock, error) {
+	height := new(big.Int).Add(keyS.bc.CurrentBlock().Number(), common.Big1)
+	if !keyS.config.IsPQKeyRegistration(height) || keyS.config.IsPQRetireLegacy(height) {
+		return nil, nil
+	}
+	cur := keyS.kbc.CurrentBlock()
+	parent := bftview.LoadMember(cur.NumberU64(), cur.Hash(), true)
+	if parent == nil || leaderIndex >= uint(len(parent.List)) || parent.List[leaderIndex] == nil {
+		return nil, nil
+	}
+	keyS.pqMu.Lock()
+	proofs := make([]string, 0, len(keyS.pqProofs))
+	for _, proof := range keyS.pqProofs {
+		if member, _ := parent.Get(proof, bftview.PublicKey); member != nil && !bftview.HasPQKeyEncoding(member.Public) {
+			proofs = append(proofs, proof)
+		}
+	}
+	keyS.pqMu.Unlock()
+	if len(proofs) == 0 {
+		return nil, nil
+	}
+	batch, err := bftview.EncodePQRegistrations(proofs)
+	if err != nil {
+		return nil, err
+	}
+	leader := parent.List[leaderIndex]
+	header := &types.KeyBlockHeader{
+		Number:     new(big.Int).Add(cur.Number(), common.Big1),
+		ParentHash: cur.Hash(),
+		Difficulty: cur.Difficulty(),
+		Time:       uint64(time.Now().Unix()),
+		BlockType:  types.PQKeyRegistration,
+		T_Number:   height.Uint64() - 1,
+	}
+	keyBlock := types.NewKeyBlock(header).WithBody(batch, "", "", "", leader.Public, leader.CoinBase)
+	domain := keyS.bc.PQKeyDomain()
+	next, err := parent.PQRegistrationCommittee(keyBlock, &domain)
+	if err != nil {
+		return nil, err
+	}
+	keyBlock.SetCommitteeHash(next.RlpHash())
+	if !next.Store(keyBlock) {
+		return nil, fmt.Errorf("cannot store proposed PQ registration committee")
+	}
+	return keyBlock, nil
 }
 
 // Try to change committee and proposal a new keyblock
@@ -268,10 +370,14 @@ func (keyS *keyService) tryProposalChangeCommittee(leaderIndex uint, isDone bool
 	if reconfigType == types.PowReconfig || reconfigType == types.PacePowReconfig {
 		ck := best.KeyCandidate
 		header.Time, header.Difficulty, header.MixDigest, header.Nonce = ck.Time, ck.Difficulty, ck.MixDigest, ck.Nonce
+		memberKey, err := bftview.CandidateMemberKey(best.PubKey)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 		newNode := &common.Cnode{
 			Address:  net.IP(best.IP).String() + ":" + strconv.Itoa(best.Port),
 			CoinBase: best.Coinbase,
-			Public:   best.PubKey,
+			Public:   memberKey,
 		}
 
 		badAddress := keyS.getBadAddress()
@@ -292,7 +398,11 @@ func (keyS *keyService) tryProposalChangeCommittee(leaderIndex uint, isDone bool
 	header.CommitteeHash = mb.RlpHash()
 	header.T_Number = keyS.bc.CurrentBlockN()
 	keyblock := types.NewKeyBlock(header)
-	keyblock = keyblock.WithBody(mb.In().Public, mb.In().CoinBase, outerPublic, outerCoinBase, mb.Leader().Public, mb.Leader().CoinBase)
+	incomingKey := mb.In().Public
+	if best != nil {
+		incomingKey = best.PubKey
+	}
+	keyblock = keyblock.WithBody(incomingKey, mb.In().CoinBase, outerPublic, outerCoinBase, mb.Leader().Public, mb.Leader().CoinBase)
 	log.Info("tryProposalChangeCommittee", "committeeHash", header.CommitteeHash, "leader", keyblock.LeaderPubKey(), "outerCoinBase", outerCoinBase)
 	mb.Store(keyblock)
 	return keyblock, mb, best, nil
@@ -419,23 +529,22 @@ func (keyS *keyService) getBestCandidate(refresh bool) *types.Candidate {
 	keyS.muBestCandidate.Lock()
 	defer keyS.muBestCandidate.Unlock()
 
+	if keyS.bestCandidate != nil && !keyS.acceptCandidateKey(keyS.bestCandidate) {
+		keyS.bestCandidate = nil
+	}
 	if refresh {
 		kNumber := keyS.kbc.CurrentBlockN() + 1
 		if keyS.bestCandidate != nil && keyS.bestCandidate.KeyCandidate.Number.Uint64() != kNumber {
 			keyS.bestCandidate = nil
 		}
-		contents := keyS.candidatepool.Content()
-		if len(contents) > 0 {
-			best := contents[0]
-			if best.KeyCandidate.Number.Uint64() == kNumber {
-				if keyS.bestCandidate == nil {
-					keyS.bestCandidate = best
-				} else if best.KeyCandidate.Nonce.Uint64() < keyS.bestCandidate.KeyCandidate.Nonce.Uint64() {
-					keyS.bestCandidate = best
-				}
-			} else {
-				log.Warn("getBestCandidate", "have not get the candidate keyNumber", keyS.kbc.CurrentBlockN(), "KeyCandidate number", best.KeyCandidate.Number.Uint64())
+		for _, best := range keyS.candidatepool.Content() {
+			if best.KeyCandidate.Number.Uint64() != kNumber || !keyS.acceptCandidateKey(best) {
+				continue
 			}
+			if keyS.bestCandidate == nil || best.KeyCandidate.Nonce.Uint64() < keyS.bestCandidate.KeyCandidate.Nonce.Uint64() {
+				keyS.bestCandidate = best
+			}
+			break // Content is ordered by ascending nonce.
 		}
 	} //end if refresh
 	if keyS.bestCandidate != nil {
@@ -444,6 +553,19 @@ func (keyS *keyService) getBestCandidate(refresh bool) *types.Candidate {
 		}
 	}
 	return keyS.bestCandidate
+}
+
+func (keyS *keyService) acceptCandidateKey(candidate *types.Candidate) bool {
+	height := new(big.Int).Add(keyS.bc.CurrentBlock().Number(), common.Big1)
+	if err := bftview.ValidateCandidateKey(keyS.config, height, keyS.bc.PQKeyDomain(), candidate.PubKey, candidate.Coinbase); err != nil {
+		return false
+	}
+	if bftview.HasPQKeyEncoding(candidate.PubKey) {
+		memberKey, err := bftview.CandidateMemberKey(candidate.PubKey)
+		parent := bftview.GetCurrentMember()
+		return err == nil && parent != nil && !parent.HasPQPublicKey(memberKey)
+	}
+	return true
 }
 
 // Set the best candidate by pow
@@ -456,7 +578,8 @@ func (keyS *keyService) setBestCandidate(bestCandidates []*types.Candidate) {
 	keyNumber := keyS.kbc.CurrentBlockN() + 1
 	for _, cand := range bestCandidates {
 		ck := cand.KeyCandidate
-		if ck.Number.Uint64() == keyNumber && ck.Nonce.Uint64() < bestNonce && bftview.GetMemberIndex(cand.PubKey) < 0 {
+		if ck != nil && ck.Number != nil && ck.Number.Uint64() == keyNumber &&
+			ck.Nonce.Uint64() < bestNonce && bftview.GetMemberIndex(cand.PubKey) < 0 && keyS.acceptCandidateKey(cand) {
 			bestNonce = ck.Nonce.Uint64()
 			keyS.muBestCandidate.Lock()
 			keyS.bestCandidate = cand

@@ -139,6 +139,11 @@ const (
 	IdentityPerWordGas  uint64 = 3
 	ModExpQuadCoeffDiv  uint64 = 20
 
+	// ML-DSA-44 gas consists of a base charge and a charge per 32-byte message word.
+	MLDSAVerifyBaseGas    uint64 = 24000
+	MLDSAVerifyPerWordGas uint64 = 12
+	MLDSAVerifyMaxMsgLen         = 4096
+
 	Bn256AddGasByzantium             uint64 = 500
 	Bn256AddGasIstanbul              uint64 = 150
 	Bn256ScalarMulGasByzantium       uint64 = 40000
@@ -166,7 +171,7 @@ var BadBlockHash = []common.Hash{
 	common.HexToHash("0xecf9006a84f035706f955c276de0191f63d0d869f2fa17b456e0190089b361e1"),
 }
 
-// core/constants.go 新增常量定义
+// Additional protocol constants
 const (
 	BadBlockNumber          = 139977
 	Roll139976ParentHash    = "0xd77e54ac71f75fddcd81678a0bd0dbb6ee1d64c6a7b4a4821e1ebce04b2e3f07"
@@ -263,6 +268,29 @@ var (
 		common.HexToAddress("0x74cd80354f9ae8989f8afd93477c267229cc7d69"),
 		common.HexToAddress("0xd3d21134f2ef4886cac5a4b91ca4cc69ed8052db"),
 		common.HexToAddress("0x01d5a57c84911e06dad39628f7b2d7e7c20f1ed7"),
+
+		// Wallets for the local 21-node post-quantum test.
+		common.HexToAddress("0x8cf051940cf82cb4f2bc23e7cc0a8309d96252da"),
+		common.HexToAddress("0x973120bd810f5680a6dd1caf42e3f5e7ce90c47c"),
+		common.HexToAddress("0x0268a274f47fc16afb27983a4bed776c767f3a9f"),
+		common.HexToAddress("0xbfa74d0420815ef6a325d1ba52c38433ae10a36c"),
+		common.HexToAddress("0x89b88b676c3c6852983bda646515938358dc82ab"),
+		common.HexToAddress("0x61a9614500aa8d6a07a0a8feb5d2101bb5908b3d"),
+		common.HexToAddress("0x4227adf31ba757ecf9c08dba2befd00072999786"),
+		common.HexToAddress("0xa3ddf3203b3bbfe28057a053268c259471e5a891"),
+		common.HexToAddress("0x122884672b681b24d658c262f0ee7ae33ccf9118"),
+		common.HexToAddress("0x3584c83c6ce1e72631236eebfeeb2ee040d95971"),
+		common.HexToAddress("0xef0dd968bfcc81e2f827da1b96e56418b32650ff"),
+		common.HexToAddress("0x7c58332f1e9e40107eb1086887d7fd0f0a9bc7f3"),
+		common.HexToAddress("0x2db39f2138308795381088c028286a3ed04111bf"),
+		common.HexToAddress("0xd209f7a680e189945af6f8d4af1acfe381df603b"),
+		common.HexToAddress("0x185b918cbe6b89fef32c53f5e3cb2e70789a63f0"),
+		common.HexToAddress("0xf305bfe0dd526ee173cfc91073025806ac059eb4"),
+		common.HexToAddress("0x61125948c63aa5e389cc943f357e1a95b61be433"),
+		common.HexToAddress("0x046fb0db4c07419f87878d707c788570eda4286c"),
+		common.HexToAddress("0xb28a4fd59fab83ebf06b272eb73e10e88451f2e4"),
+		common.HexToAddress("0x6fc920e95182e376bcef06d73948b3f253e7dd21"),
+		common.HexToAddress("0x96be0e2bf5bb3f544194dffc93475688403ad303"),
 	}
 )
 

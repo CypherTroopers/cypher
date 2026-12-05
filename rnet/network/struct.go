@@ -53,6 +53,11 @@ type Envelope struct {
 	Msg Message
 	// which constructors are used
 	Constructors protobuf.Constructors
+
+	// Reachability replies in v2 travel back through the connection that
+	// received the probe. ProbeResponse is true on its originating side.
+	ReplyToProbe  func(Message) error
+	ProbeResponse bool
 }
 
 // ServerIdentity is used to represent a Server in the whole internet.

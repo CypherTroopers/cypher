@@ -86,7 +86,9 @@ func (b *EthAPIBackend) CommitteeMembers(ctx context.Context, blockNr rpc.BlockN
 	return b.eth.keyBlockChain.GetCommitteeByNumber(uint64(blockNr)), nil
 }
 
-func (b *EthAPIBackend) RescueCommittee(configPath string) (*bftview.Committee, common.Hash, error) {
+func (b *EthAPIBackend) RescueCommittee(ctx context.Context, configPath string) (*bftview.Committee, common.Hash, error) {
+	currentKeyNumber := b.KeyBlockNumber()
+
 	data, err := ioutil.ReadFile(configPath)
 	if err != nil {
 		return nil, common.Hash{}, fmt.Errorf("failed to read config file: %v", err)
@@ -97,14 +99,13 @@ func (b *EthAPIBackend) RescueCommittee(configPath string) (*bftview.Committee, 
 		return nil, common.Hash{}, fmt.Errorf("failed to parse config: %v", err)
 	}
 
-	log.Info("RescueCommittee, latetKeyNumber:%d, configNumber:%d", b.KeyBlockNumber(), config.KeyBlockNumber)
+	log.Info("RescueCommittee", "latestKeyNumber", currentKeyNumber, "configNumber", config.KeyBlockNumber)
 
 	// Define trusted key block heights for rescue operations
-	rescueTrustHeights := []uint64{178145, 313785} // replace with actual trusted heights
+	rescueTrustHeights := []uint64{178145, 313785}
 
 	// Check if KeyBlockNumber matches and exists in trusted heights array
-	currentKeyNumber := b.KeyBlockNumber()
-	if currentKeyNumber != config.KeyBlockNumber {
+	if currentKeyNumber != config.KeyBlockNumber || b.KeyBlockNumber() != currentKeyNumber {
 		return nil, common.Hash{}, errors.New("not the newest keynumber")
 	}
 

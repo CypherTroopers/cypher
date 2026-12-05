@@ -21,15 +21,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/cypherium/cypher/accounts"
+	"github.com/cypherium/cypher/accounts/abi"
+	"github.com/cypherium/cypher/accounts/keystore"
+	"github.com/davecgh/go-spew/spew"
 	"math/big"
 	"net"
 	"strings"
 	"sync/atomic"
 	"time"
-	"github.com/cypherium/cypher/accounts"
-	"github.com/cypherium/cypher/accounts/abi"
-	"github.com/cypherium/cypher/accounts/keystore"
-	"github.com/davecgh/go-spew/spew"
 
 	//"github.com/cypherium/cypher/accounts/scwallet"
 	"github.com/cypherium/cypher/common"
@@ -45,9 +45,9 @@ import (
 	"github.com/cypherium/cypher/p2p"
 	"github.com/cypherium/cypher/params"
 
+	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/rlp"
 	"github.com/cypherium/cypher/rpc"
-	"github.com/cypherium/cypher/reconfig/bftview"
 )
 
 type TransactionType uint8
@@ -623,17 +623,17 @@ func (s *PublicBlockChainAPI) KeyBlockNumber() hexutil.Uint64 {
 	return hexutil.Uint64(keyblock.NumberU64())
 }
 
-func (s *PublicBlockChainAPI) RescueCommittee(args bftview.RescueCommitteeArgs) (bool, error) {
-    committee, keyBlockHash, err := s.b.RescueCommittee(args.ConfigPath)
-    if err != nil {
-        return false, err
-    }
+func (s *PublicBlockChainAPI) RescueCommittee(ctx context.Context, args bftview.RescueCommitteeArgs) (bool, error) {
+	committee, keyBlockHash, err := s.b.RescueCommittee(ctx, args.ConfigPath)
+	if err != nil {
+		return false, err
+	}
 	if (keyBlockHash == common.Hash{}) {
-        return false, errors.New("key block hash is empty (invalid config)")
-    }
-    keyblock := s.b.GetKeyBlockChain().GetBlockByHash(keyBlockHash)
-    bftview.SetRescueMode(keyblock.NumberU64(), keyblock.Hash(), committee)
-    return true, nil
+		return false, errors.New("key block hash is empty (invalid config)")
+	}
+	keyblock := s.b.GetKeyBlockChain().GetBlockByHash(keyBlockHash)
+	bftview.SetRescueMode(keyblock.NumberU64(), keyblock.Hash(), committee)
+	return true, nil
 }
 
 // GetBalance returns the amount of wei for the given address in the state of the
@@ -741,10 +741,10 @@ func (s *PublicBlockChainAPI) GetHeaderByHash(ctx context.Context, hash common.H
 }
 
 // GetBlockByNumber returns the requested canonical block.
-// * When blockNr is -1 the chain head is returned.
-// * When blockNr is -2 the pending chain head is returned.
-// * When fullTx is true all transactions in the block are returned, otherwise
-//   only the transaction hash is returned.
+//   - When blockNr is -1 the chain head is returned.
+//   - When blockNr is -2 the pending chain head is returned.
+//   - When fullTx is true all transactions in the block are returned, otherwise
+//     only the transaction hash is returned.
 func (s *PublicBlockChainAPI) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber, fullTx bool) (map[string]interface{}, error) {
 	block, err := s.b.BlockByNumber(ctx, number)
 	if block != nil && err == nil {
@@ -871,6 +871,7 @@ func (s *PublicBlockChainAPI) GetCommitteeMember(ctx context.Context, blockNr rp
 	}
 	return nil, err
 }
+
 // GetCode returns the code stored at the given address in the state for the given block number.
 func (s *PublicBlockChainAPI) GetCode(ctx context.Context, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
 	state, _, err := s.b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHash)
@@ -1393,9 +1394,14 @@ type RPCTransaction struct {
 	To               *common.Address `json:"to"`
 	TransactionIndex *hexutil.Uint64 `json:"transactionIndex"`
 	Value            *hexutil.Big    `json:"value"`
-	V                *hexutil.Big    `json:"v"`
-	R                *hexutil.Big    `json:"r"`
-	S                *hexutil.Big    `json:"s"`
+	V                *hexutil.Big    `json:"v,omitempty"`
+	R                *hexutil.Big    `json:"r,omitempty"`
+	S                *hexutil.Big    `json:"s,omitempty"`
+	Type             hexutil.Uint64  `json:"type,omitempty"`
+	ChainID          *hexutil.Big    `json:"chainId,omitempty"`
+	ParamID          hexutil.Uint64  `json:"paramId,omitempty"`
+	PublicKey        hexutil.Bytes   `json:"publicKey,omitempty"`
+	Signature        hexutil.Bytes   `json:"signature,omitempty"`
 }
 
 // newRPCTransaction returns a transaction that will serialize to the RPC
@@ -1421,6 +1427,12 @@ func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber
 		V:        (*hexutil.Big)(v),
 		R:        (*hexutil.Big)(r),
 		S:        (*hexutil.Big)(s),
+	}
+	if tx.IsPQ() {
+		paramID, publicKey, signature := tx.PQSignatureFields()
+		result.Type = hexutil.Uint64(tx.Type())
+		result.ChainID = (*hexutil.Big)(tx.ChainId())
+		result.ParamID, result.PublicKey, result.Signature = hexutil.Uint64(paramID), publicKey, signature
 	}
 	if blockHash != (common.Hash{}) {
 		result.BlockHash = &blockHash
@@ -1450,7 +1462,7 @@ func newRPCRawTransactionFromBlockIndex(b *types.Block, index uint64) hexutil.By
 	if index >= uint64(len(txs)) {
 		return nil
 	}
-	blob, _ := rlp.EncodeToBytes(txs[index])
+	blob, _ := txs[index].MarshalBinary()
 	return blob
 }
 
@@ -1581,8 +1593,7 @@ func (s *PublicTransactionPoolAPI) GetRawTransactionByHash(ctx context.Context, 
 			return nil, nil
 		}
 	}
-	// Serialize to RLP and return
-	return rlp.EncodeToBytes(tx)
+	return tx.MarshalBinary()
 }
 
 // GetTransactionReceipt returns the transaction receipt for the given transaction hash.
@@ -1619,8 +1630,17 @@ func (s *PublicTransactionPoolAPI) GetTransactionReceipt(ctx context.Context, ha
 		"logs":              receipt.Logs,
 		"logsBloom":         receipt.Bloom,
 	}
+	if tx.IsPQ() {
+		fields["type"] = hexutil.Uint64(tx.Type())
+	}
 
-	fields["status"] = hexutil.Uint(0x01)
+	if len(receipt.PostState) == 0 {
+		fields["status"] = hexutil.Uint64(receipt.Status)
+	} else {
+		// Pre-Byzantium receipts store a state root instead of an execution
+		// status. Keep the historical RPC response for those receipts.
+		fields["status"] = hexutil.Uint64(types.ReceiptStatusSuccessful)
+	}
 
 	if receipt.Logs == nil {
 		fields["logs"] = [][]*types.Log{}
@@ -1735,13 +1755,16 @@ func (args *SendTxArgs) toTransaction() *types.Transaction {
 // SubmitTransaction is a helper function that submits tx to txPool and logs a message.
 func SubmitTransaction(ctx context.Context, b Backend, tx *types.Transaction, sync bool) (common.Hash, error) {
 	log.Info("SubmitTransaction", "tx chainid", tx.ChainId(), "tx ", tx.V())
+	config, blockNumber := b.ChainConfig(), b.CurrentBlock().Number()
+	if err := types.CheckTransactionType(config, new(big.Int).Add(blockNumber, big.NewInt(1)), tx.Type()); err != nil {
+		return common.Hash{}, err
+	}
 	// If the transaction fee cap is already specified, ensure the
 	// fee of the given transaction is _reasonable_.
 	if err := checkTxFee(tx.GasPrice(), tx.Gas(), b.RPCTxFeeCap()); err != nil {
 		return common.Hash{}, err
 	}
-	var signer types.Signer
-	signer = types.MakeSignerAutoJudgement(b.ChainConfig(), b.CurrentBlock().Number(), tx.V())
+	signer := types.MakeSignerForTransaction(config, blockNumber, tx)
 	from, err := types.Sender(signer, tx)
 	if err != nil {
 		return common.Hash{}, err
@@ -1944,7 +1967,7 @@ func (s *PublicTransactionPoolAPI) AutoTransaction(ctx context.Context, run int,
 func (s *PublicTransactionPoolAPI) SendRawTransaction(ctx context.Context, encodedTx hexutil.Bytes) (common.Hash, error) {
 	log.Info("SendRawTransaction")
 	tx := new(types.Transaction)
-	if err := rlp.DecodeBytes(encodedTx, tx); err != nil {
+	if err := tx.UnmarshalBinary(encodedTx); err != nil {
 		return common.Hash{}, err
 	}
 	return SubmitTransaction(ctx, s.b, tx, true)
@@ -2068,6 +2091,9 @@ func (s *PublicTransactionPoolAPI) Resend(ctx context.Context, sendArgs SendTxAr
 		return common.Hash{}, err
 	}
 	for _, p := range pending {
+		if p.IsPQ() {
+			continue // Replacements for native PQ accounts are signed offline.
+		}
 		var signer types.Signer = types.HomesteadSigner{}
 		if p.Protected() {
 			signer = types.NewEIP155Signer(p.ChainId())

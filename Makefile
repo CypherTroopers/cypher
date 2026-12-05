@@ -10,8 +10,6 @@
 
 GOBIN = ./build/bin
 GO ?= latest
-# The repository still contains a legacy govendor tree without modules.txt.
-# Force module resolution until that tree is removed or regenerated.
 GORUN = env GO111MODULE=on GOFLAGS=-mod=mod go run
 
 cypher:

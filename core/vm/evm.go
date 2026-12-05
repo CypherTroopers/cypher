@@ -43,8 +43,19 @@ type (
 )
 
 func (evm *EVM) precompile(addr common.Address) (PrecompiledContract, bool) {
+	if evm.chainRules.IsPQRetireLegacy {
+		switch addr {
+		case common.Address{19: 1}, common.Address{19: 6}, common.Address{19: 7}, common.Address{19: 8}:
+			// A call must fail explicitly. An unassigned address can return
+			// a successful call with empty output, which changes caller checks.
+			return retiredPrecompile{}, true
+		}
+	}
 	var precompiles map[common.Address]PrecompiledContract
 	switch {
+	case evm.chainRules.IsPQ:
+		// The PQ fork uses the Istanbul precompile set and supersedes YoloV1.
+		precompiles = PrecompiledContractsPQ
 	case evm.chainRules.IsYoloV1:
 		precompiles = PrecompiledContractsYoloV1
 	case evm.chainRules.IsIstanbul:
@@ -56,6 +67,12 @@ func (evm *EVM) precompile(addr common.Address) (PrecompiledContract, bool) {
 	}
 	p, ok := precompiles[addr]
 	return p, ok
+}
+
+// IsPrecompile reports whether the address is a precompile in this EVM's rules.
+func (evm *EVM) IsPrecompile(addr common.Address) bool {
+	_, ok := evm.precompile(addr)
+	return ok
 }
 
 // run runs the given contract and takes care of running precompiles with a fallback to the byte code interpreter.
@@ -168,6 +185,12 @@ func NewEVM(ctx Context, statedb StateDB, chainConfig *params.ChainConfig, vmCon
 	// as we always want to have the built-in EVM as the failover option.
 	evm.interpreters = append(evm.interpreters, NewEVMInterpreter(evm, vmConfig))
 	evm.interpreter = evm.interpreters[0]
+
+	if vmConfig.Debug {
+		if tracer, ok := vmConfig.Tracer.(interface{ CaptureEVM(*EVM) }); ok {
+			tracer.CaptureEVM(evm)
+		}
+	}
 
 	return evm
 }

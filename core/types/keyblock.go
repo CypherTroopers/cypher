@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	PowReconfig     = 1
-	TimeReconfig    = 2
-	PaceReconfig    = 3
-	PacePowReconfig = 4
-	Initialization  = 9
+	PowReconfig       = 1
+	TimeReconfig      = 2
+	PaceReconfig      = 3
+	PacePowReconfig   = 4
+	PQKeyRegistration = 5
+	Initialization    = 9
 )
 
 // Header represents a block header in the Cypherium blockchain.

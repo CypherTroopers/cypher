@@ -1,6 +1,7 @@
 package network
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,17 +12,18 @@ import (
 )
 
 // Router handles all networking operations such as:
-//   * listening to incoming connections using a host.Listener method
-//   * opening up new connections using host.Connect method
-//   * dispatching incoming message using a Dispatcher
-//   * dispatching outgoing message maintaining a translation
-//   between ServerIdentity <-> address
-//   * managing the re-connections of non-working Conn
+//   - listening to incoming connections using a host.Listener method
+//   - opening up new connections using host.Connect method
+//   - dispatching incoming message using a Dispatcher
+//   - dispatching outgoing message maintaining a translation
+//     between ServerIdentity <-> address
+//   - managing the re-connections of non-working Conn
+//
 // Most caller should use the creation function like NewKCPRouter(...),
 // NewLocalRouter(...) then use the Host such as:
 //
-//   router.Start() // will listen for incoming Conn and block
-//   router.Stop() // will stop the listening and the managing of all Conn
+//	router.Start() // will listen for incoming Conn and block
+//	router.Stop() // will stop the listening and the managing of all Conn
 type Router struct {
 	// id is our own ServerIdentity
 	ServerIdentity *ServerIdentity
@@ -57,8 +59,9 @@ type Router struct {
 	// log message meant to discourage KCP connections.
 	UnauthOk bool
 
-	sendsMap map[ServerIdentityID]int
-	sendMu   sync.Mutex
+	pqReachabilityMessage MessageTypeID
+	sendsMap              map[ServerIdentityID]int
+	sendMu                sync.Mutex
 }
 
 // NewRouter returns a new Router attached to a ServerIdentity and the host we want to
@@ -236,7 +239,7 @@ func (r *Router) Send(e *ServerIdentity, msg Message, bForeConnect bool) (uint64
 	}
 
 	//log.Debug("Send msg", "address", r.address, "to", e, "msg", msg)
-	sentLen, err := c.Send(msg)
+	sentLen, err := r.sendOnConnection(c, e, msg, bForeConnect)
 	totSentLen += sentLen
 	if err != nil {
 		log.Warn("Send msg try again", "address", r.address, "Couldn't send to", e, "error", err)
@@ -245,7 +248,7 @@ func (r *Router) Send(e *ServerIdentity, msg Message, bForeConnect bool) (uint64
 		if err != nil {
 			return totSentLen, err
 		}
-		sentLen, err = c.Send(msg)
+		sentLen, err = r.sendOnConnection(c, e, msg, bForeConnect)
 		totSentLen += sentLen
 		if err != nil {
 			return totSentLen, err
@@ -253,6 +256,54 @@ func (r *Router) Send(e *ServerIdentity, msg Message, bForeConnect bool) (uint64
 	}
 	//log.Debug("Message sent")
 	return totSentLen, nil
+}
+
+func (r *Router) authorizePQMessage(c Conn, remote *ServerIdentity, msgType MessageTypeID) error {
+	kcp, ok := c.(*KCPConn)
+	if !ok || kcp.pq == nil || kcp.pq.auth == nil {
+		if r.PQAuthEnabled() {
+			return errPQRequired
+		}
+		return nil
+	}
+	binding := kcp.pq.auth
+	provider, ok := kcp.identity.(PQAuthIdentity)
+	if !ok {
+		return errPQIdentity
+	}
+	members := provider.CommitteeMLDSA()
+	localID, public, localKey := provider.LocalMLDSA()
+	if len(binding.localPQ) != 0 && (localKey == nil || !bytes.Equal(binding.localID, localID) || !bytes.Equal(binding.localPQ, public)) {
+		return errPQIdentity
+	}
+	if len(binding.localPQ) == 0 && pqAuthMember(members, localID) != nil {
+		return errPQIdentity
+	}
+	if !pqAuthAddress(members, r.ServerIdentity.Address.NetworkAddress(), binding.localID, binding.localPQ) ||
+		!pqAuthAddress(members, remote.Address.NetworkAddress(), kcp.pq.peerKey, binding.peerKey) {
+		return errPQIdentity
+	}
+	if binding.mutual() || r.isPQReachabilityMessage(msgType) {
+		return nil
+	}
+	return errPQIdentity
+}
+
+func (r *Router) isPQReachabilityMessage(msgType MessageTypeID) bool {
+	return !r.pqReachabilityMessage.IsNil() && msgType.Equal(r.pqReachabilityMessage)
+}
+
+func (r *Router) sendOnConnection(c Conn, remote *ServerIdentity, msg Message, probeRequest bool) (uint64, error) {
+	msgType := MessageType(msg)
+	if err := r.authorizePQMessage(c, remote, msgType); err != nil {
+		kcpIdentityRejected.Inc(1)
+		c.Close()
+		return 0, err
+	}
+	if kcp, ok := c.(*KCPConn); ok && kcp.pq != nil && kcp.pq.auth != nil && probeRequest && r.isPQReachabilityMessage(msgType) {
+		kcp.probePending.Store(true)
+	}
+	return c.Send(msg)
 }
 
 // connect starts a new connection and launches the listener for incoming
@@ -265,8 +316,16 @@ func (r *Router) connect(si *ServerIdentity) (Conn, uint64, error) {
 		return nil, 0, err
 	}
 	log.Info("Connect", "Connected to", si.Address)
+	identity := r.ServerIdentity
+	if kcp, ok := c.(*KCPConn); ok && kcp.pq != nil {
+		// The message's ID must agree with the address checked by the receiver.
+		canonical := *identity
+		canonical.ID = NewServerIdentity(identity.Address.NetworkAddress()).ID
+		identity = &canonical
+	}
 	var sentLen uint64
-	if sentLen, err = c.Send(r.ServerIdentity); err != nil {
+	if sentLen, err = c.Send(identity); err != nil {
+		c.Close()
 		return nil, sentLen, err
 	}
 
@@ -362,7 +421,21 @@ func (r *Router) handleConn(remote *ServerIdentity, c Conn) {
 		}
 		try = 0
 
+		if err := r.authorizePQMessage(c, remote, packet.MsgType); err != nil {
+			kcpIdentityRejected.Inc(1)
+			return
+		}
 		packet.ServerIdentity = remote
+		if kcp, ok := c.(*KCPConn); ok && kcp.pq != nil && kcp.pq.auth != nil && r.isPQReachabilityMessage(packet.MsgType) {
+			packet.ProbeResponse = kcp.probePending.Swap(false)
+			packet.ReplyToProbe = func(msg Message) error {
+				if !r.isPQReachabilityMessage(MessageType(msg)) {
+					return errPQIdentity
+				}
+				_, err := r.sendOnConnection(c, remote, msg, false)
+				return err
+			}
+		}
 
 		if err := r.Dispatch(packet); err != nil {
 			log.Error("HandleConn", "Error dispatching:", err)
@@ -406,6 +479,9 @@ func (r *Router) launchHandleRoutine(dst *ServerIdentity, c Conn) error {
 	defer r.Unlock()
 	if r.isClosed {
 		return ErrClosed
+	}
+	if kcp, ok := c.(*KCPConn); ok {
+		kcp.trackSession()
 	}
 	r.wg.Add(1)
 	go r.handleConn(dst, c)
@@ -471,6 +547,17 @@ func (r *Router) receiveServerIdentity(c Conn) (*ServerIdentity, error) {
 
 	// Set the ServerIdentity for this connection
 	dst := nm.Msg.(*ServerIdentity)
+	if kcp, ok := c.(*KCPConn); ok && kcp.pq != nil {
+		address := dst.Address.NetworkAddress()
+		if address == "" || !dst.ID.Equal(NewServerIdentity(address).ID) {
+			kcpIdentityRejected.Inc(1)
+			return nil, errPQIdentity
+		}
+		if err := kcp.pq.checkPeerAddress(kcp.identity, address); err != nil {
+			kcpIdentityRejected.Inc(1)
+			return nil, err
+		}
+	}
 
 	log.Debug("receiveServerIdentity", "", r.address, "from", dst.Address)
 	return dst, nil

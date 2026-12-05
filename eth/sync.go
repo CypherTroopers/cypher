@@ -270,11 +270,14 @@ func (cs *chainSyncer) modeAndLocalHead() (downloader.SyncMode, *big.Int) {
 	}
 	// We are probably in full sync, but we might have rewound to before the
 	// fast sync pivot, check if we should reenable
-	if pivot := rawdb.ReadLastPivotNumber(cs.pm.chaindb); pivot != nil {
-		if head := cs.pm.blockchain.CurrentBlock(); head.NumberU64() < *pivot {
-			block := cs.pm.blockchain.CurrentFastBlock()
-			td := cs.pm.blockchain.GetTdByHash(block.Hash())
-			return downloader.FastSync, td
+	config := cs.pm.blockchain.Config()
+	if config.PQConsensusBlock == nil && config.PQTxBlock == nil {
+		if pivot := rawdb.ReadLastPivotNumber(cs.pm.chaindb); pivot != nil {
+			if head := cs.pm.blockchain.CurrentBlock(); head.NumberU64() < *pivot {
+				block := cs.pm.blockchain.CurrentFastBlock()
+				td := cs.pm.blockchain.GetTdByHash(block.Hash())
+				return downloader.FastSync, td
+			}
 		}
 	}
 	// Nope, we're really full syncing

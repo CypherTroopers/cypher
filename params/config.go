@@ -47,7 +47,7 @@ func IsCypheriumMainnet(config *ChainConfig, genesis common.Hash) bool {
 // the chain it belongs to.
 var TrustedCheckpoints = map[common.Hash]*TrustedCheckpoint{
 	MainnetGenesisHash: MainnetTrustedCheckpoint,
-//	CypheriumGenesisHash: CypheriumTrustedCheckpoint,
+	//	CypheriumGenesisHash: CypheriumTrustedCheckpoint,
 	RopstenGenesisHash: RopstenTrustedCheckpoint,
 	RinkebyGenesisHash: RinkebyTrustedCheckpoint,
 	GoerliGenesisHash:  GoerliTrustedCheckpoint,
@@ -56,7 +56,7 @@ var TrustedCheckpoints = map[common.Hash]*TrustedCheckpoint{
 // CheckpointOracles associates each known checkpoint oracles with the genesis hash of
 // the chain it belongs to.
 var CheckpointOracles = map[common.Hash]*CheckpointOracleConfig{
-//	MainnetGenesisHash: MainnetCheckpointOracle,
+	//	MainnetGenesisHash: MainnetCheckpointOracle,
 	RopstenGenesisHash: RopstenCheckpointOracle,
 	RinkebyGenesisHash: RinkebyCheckpointOracle,
 	GoerliGenesisHash:  GoerliCheckpointOracle,
@@ -65,28 +65,41 @@ var CheckpointOracles = map[common.Hash]*CheckpointOracleConfig{
 var (
 	// MainnetChainConfig is the chain parameters to run a node on the main network.
 	MainnetChainConfig = &ChainConfig{
-		ChainID:             big.NewInt(16166),
-		HomesteadBlock:      big.NewInt(182530),
-		DAOForkBlock:        nil,
-		DAOForkSupport:      false,
-		EIP150Block:         big.NewInt(182530),
-		EIP150Hash:          common.HexToHash("0x37865ef3c30acc4149e8dd8d0668451c675dd8426039eeec0d7398f26861708e"),
-		EIP155Block:         big.NewInt(182530),
-		EIP158Block:         big.NewInt(182530),
-		ByzantiumBlock:      big.NewInt(182530),
-		ConstantinopleBlock: big.NewInt(182530),
-		PetersburgBlock:     big.NewInt(182530),
-		IstanbulBlock:       big.NewInt(182530),
-		MuirGlacierBlock:    big.NewInt(182530),
-		Ethash:              new(EthashConfig)}
+		ChainID:                big.NewInt(16166),
+		HomesteadBlock:         big.NewInt(182530),
+		DAOForkBlock:           nil,
+		DAOForkSupport:         false,
+		EIP150Block:            big.NewInt(182530),
+		EIP150Hash:             common.HexToHash("0x37865ef3c30acc4149e8dd8d0668451c675dd8426039eeec0d7398f26861708e"),
+		EIP155Block:            big.NewInt(182530),
+		EIP158Block:            big.NewInt(182530),
+		ByzantiumBlock:         big.NewInt(182530),
+		ConstantinopleBlock:    big.NewInt(182530),
+		PetersburgBlock:        big.NewInt(182530),
+		IstanbulBlock:          big.NewInt(182530),
+		MuirGlacierBlock:       big.NewInt(182530),
+		PQBlock:                big.NewInt(390000),
+		PQKeyRegistrationBlock: big.NewInt(390000),
+		PQConsensusBlock:       big.NewInt(390020),
+
+		// Local rehearsal schedule. Confirm the current head before enabling each step.
+		// P2 opens native PQ transactions and the migration window.
+		// PQTxBlock: big.NewInt(390060),
+		// P3 requires PQ-only consensus and closes legacy spending and new commitments.
+		// PQDefaultBlock:         big.NewInt(390090),
+		// PQMigrationDelayBlocks: 5,
+		// P4 closes legacy verification for new activity. Prepare PQ peers before enabling it.
+		// PQRetireLegacyBlock: big.NewInt(390120),
+
+		Ethash: new(EthashConfig)}
 
 	// MainnetTrustedCheckpoint contains the light client trusted checkpoint for the main network.
 	MainnetTrustedCheckpoint = &TrustedCheckpoint{
-          SectionIndex: 182, // Block 182,529 section index (182,529 ÷ 1000 ≈ 182)
-          SectionHead:  common.HexToHash("0x32d96527ae12d49f4cd75d4446cece1324dcc4d54d63f48ddbec7596ab7a061b"),
-          CHTRoot:      common.HexToHash("0x997a477225b460cdc2f92a0e6abb16823144af38836254f99a5a4a58aab1e5bd"),
-          BloomRoot:    common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000000"),
-      }
+		SectionIndex: 182, // Block 182,529 section index (182,529 ÷ 1000 ≈ 182)
+		SectionHead:  common.HexToHash("0x32d96527ae12d49f4cd75d4446cece1324dcc4d54d63f48ddbec7596ab7a061b"),
+		CHTRoot:      common.HexToHash("0x997a477225b460cdc2f92a0e6abb16823144af38836254f99a5a4a58aab1e5bd"),
+		BloomRoot:    common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000000"),
+	}
 
 	// RopstenChainConfig contains the chain parameters to run a node on the Ropsten test network.
 	RopstenChainConfig = &ChainConfig{
@@ -235,19 +248,19 @@ var (
 	//
 	// This configuration is intentionally not using keyed fields to force anyone
 	// adding flags to the config to also have to set these fields.
-	AllEthashProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, false, 32, 35, big.NewInt(0), nil, nil, "", false}
+	AllEthashProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, false, 32, 35, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil, nil, nil, 0, nil}
 
 	// AllCliqueProtocolChanges contains every protocol change (EIPs) introduced
 	// and accepted by the Ethereum core developers into the Clique consensus.
 	//
 	// This configuration is intentionally not using keyed fields to force anyone
 	// adding flags to the config to also have to set these fields.
-	AllCliqueProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, nil, &CliqueConfig{Period: 0, Epoch: 30000}, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false}
+	AllCliqueProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, nil, &CliqueConfig{Period: 0, Epoch: 30000}, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil, nil, nil, 0, nil}
 
-	TestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false}
+	TestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil, nil, nil, 0, nil}
 	TestRules       = TestChainConfig.Rules(new(big.Int))
 
-	CypherTestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, true, 64, 32, big.NewInt(0), nil, nil, "", false}
+	CypherTestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, true, 64, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil, nil, nil, 0, nil}
 )
 
 // TrustedCheckpoint represents a set of post-processed trie roots (CHT and
@@ -341,6 +354,18 @@ type ChainConfig struct {
 	GenCommittee GenesisCommittee `json:"committee"      gencodec:"required"`
 	RnetPort     string           `json:"rnetport,omitempty"`
 	EnabledTPS   bool
+
+	// KeyBlockValidationBlock activates checks on embedded key blocks by transaction height.
+	KeyBlockValidationBlock *big.Int `json:"keyBlockValidationBlock,omitempty"`
+
+	// PQ fork heights refer to transaction blocks. A nil height disables that phase.
+	PQBlock                *big.Int `json:"pqBlock,omitempty"`                // ML-DSA verification precompile
+	PQConsensusBlock       *big.Int `json:"pqConsensusBlock,omitempty"`       // dual-signed quorum certificates
+	PQTxBlock              *big.Int `json:"pqTxBlock,omitempty"`              // native PQ transactions and migration
+	PQDefaultBlock         *big.Int `json:"pqDefaultBlock,omitempty"`         // PQ authentication by default
+	PQKeyRegistrationBlock *big.Int `json:"pqKeyRegistrationBlock,omitempty"` // optional validator PQ key enrollment
+	PQMigrationDelayBlocks uint64   `json:"pqMigrationDelayBlocks,omitempty"` // confirmations required before a reveal
+	PQRetireLegacyBlock    *big.Int `json:"pqRetireLegacyBlock,omitempty"`    // closes legacy authentication paths for new blocks
 }
 type GenesisCommittee map[int]common.Cnode
 
@@ -389,7 +414,7 @@ func (c *ChainConfig) String() string {
 	default:
 		engine = "unknown"
 	}
-	return fmt.Sprintf("{ChainID: %v Homestead: %v DAO: %v DAOSupport: %v EIP150: %v EIP155: %v EIP158: %v Byzantium: %v HasPrivate: %v Constantinople: %v TransactionSizeLimit: %v MaxCodeSize: %v Petersburg: %v Istanbul: %v, Muir Glacier: %v YOLO v1: %v Engine: %v}",
+	return fmt.Sprintf("{ChainID: %v Homestead: %v DAO: %v DAOSupport: %v EIP150: %v EIP155: %v EIP158: %v Byzantium: %v HasPrivate: %v Constantinople: %v TransactionSizeLimit: %v MaxCodeSize: %v Petersburg: %v Istanbul: %v, Muir Glacier: %v YOLO v1: %v PQ: %v PQKeyRegistration: %v PQConsensus: %v PQTx: %v PQDefault: %v PQRetireLegacy: %v PQMigrationDelayBlocks: %d Engine: %v}",
 		c.ChainID,
 		c.HomesteadBlock,
 		c.DAOForkBlock,
@@ -406,6 +431,13 @@ func (c *ChainConfig) String() string {
 		c.IstanbulBlock,
 		c.MuirGlacierBlock,
 		c.YoloV1Block,
+		c.PQBlock,
+		c.PQKeyRegistrationBlock,
+		c.PQConsensusBlock,
+		c.PQTxBlock,
+		c.PQDefaultBlock,
+		c.PQRetireLegacyBlock,
+		c.PQMigrationDelayBlocks,
 		engine,
 	)
 }
@@ -474,6 +506,41 @@ func (c *ChainConfig) IsPetersburg(num *big.Int) bool {
 // IsIstanbul returns whether num is either equal to the Istanbul fork block or greater.
 func (c *ChainConfig) IsIstanbul(num *big.Int) bool {
 	return isForked(c.IstanbulBlock, num)
+}
+
+// IsKeyBlockValidation reports whether embedded key-block checks are active.
+func (c *ChainConfig) IsKeyBlockValidation(num *big.Int) bool {
+	return isForked(c.KeyBlockValidationBlock, num)
+}
+
+// IsPQ reports whether the PQ precompile fork is active at num.
+func (c *ChainConfig) IsPQ(num *big.Int) bool {
+	return isForked(c.PQBlock, num)
+}
+
+// IsPQKeyRegistration reports whether validator PQ registrations are enabled at num.
+func (c *ChainConfig) IsPQKeyRegistration(num *big.Int) bool {
+	return isForked(c.PQKeyRegistrationBlock, num)
+}
+
+// IsPQConsensus reports whether the dual-signature consensus fork is active at num.
+func (c *ChainConfig) IsPQConsensus(num *big.Int) bool {
+	return isForked(c.PQConsensusBlock, num)
+}
+
+// IsPQTx reports whether the native PQ transaction fork is active at num.
+func (c *ChainConfig) IsPQTx(num *big.Int) bool {
+	return isForked(c.PQTxBlock, num)
+}
+
+// IsPQDefault reports whether the PQ default fork is active at num.
+func (c *ChainConfig) IsPQDefault(num *big.Int) bool {
+	return isForked(c.PQDefaultBlock, num)
+}
+
+// IsPQRetireLegacy reports whether the legacy authentication cutoff applies at num.
+func (c *ChainConfig) IsPQRetireLegacy(num *big.Int) bool {
+	return isForked(c.PQRetireLegacyBlock, num)
 }
 
 // IsYoloV1 returns whether num is either equal to the YoloV1 fork block or greater.
@@ -593,16 +660,27 @@ func isMaxCodeSizeConfigCompatible(c1, c2 *ChainConfig, head *big.Int) (error, *
 	return nil, big.NewInt(0), big.NewInt(0)
 }
 
-// CheckConfigForkOrder checks that we don't "skip" any forks, cypher isn't pluggable enough
-// to guarantee that forks
-func (c *ChainConfig) CheckConfigForkOrder() error {
-	type fork struct {
-		name     string
-		block    *big.Int
-		optional bool // if true, the fork may be nil and next fork is still allowed
+type blockFork struct {
+	name     string
+	block    *big.Int
+	optional bool
+}
+
+func (c *ChainConfig) pqForks() [6]blockFork {
+	return [6]blockFork{
+		{name: "pqBlock", block: c.PQBlock, optional: true},
+		{name: "pqKeyRegistrationBlock", block: c.PQKeyRegistrationBlock, optional: true},
+		{name: "pqConsensusBlock", block: c.PQConsensusBlock, optional: true},
+		{name: "pqTxBlock", block: c.PQTxBlock, optional: true},
+		{name: "pqDefaultBlock", block: c.PQDefaultBlock, optional: true},
+		{name: "pqRetireLegacyBlock", block: c.PQRetireLegacyBlock, optional: true},
 	}
-	var lastFork fork
-	for _, cur := range []fork{
+}
+
+// CheckConfigForkOrder checks that configured forks are ordered and required forks
+// have not been skipped.
+func (c *ChainConfig) CheckConfigForkOrder() error {
+	forks := []blockFork{
 		{name: "homesteadBlock", block: c.HomesteadBlock},
 		{name: "daoForkBlock", block: c.DAOForkBlock, optional: true},
 		{name: "eip150Block", block: c.EIP150Block},
@@ -613,8 +691,47 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		{name: "petersburgBlock", block: c.PetersburgBlock},
 		{name: "istanbulBlock", block: c.IstanbulBlock},
 		{name: "muirGlacierBlock", block: c.MuirGlacierBlock, optional: true},
-		{name: "yoloV1Block", block: c.YoloV1Block},
-	} {
+	}
+	yolo := blockFork{name: "yoloV1Block", block: c.YoloV1Block}
+	keyBlockValidation := blockFork{name: "keyBlockValidationBlock", block: c.KeyBlockValidationBlock, optional: true}
+	if err := checkBlockForkOrder(append(forks, keyBlockValidation, yolo)); err != nil {
+		return err
+	}
+	// The embedded key-block checks and the PQ phases have independent schedules.
+	pqForks := c.pqForks()
+	for _, fork := range pqForks {
+		if fork.block != nil && !fork.block.IsUint64() {
+			return fmt.Errorf("%s must be a uint64 block number: %v", fork.name, fork.block)
+		}
+	}
+	if c.PQConsensusBlock != nil && (c.PQKeyRegistrationBlock == nil || c.PQKeyRegistrationBlock.Cmp(c.PQConsensusBlock) >= 0) {
+		return errors.New("pqConsensusBlock requires an earlier pqKeyRegistrationBlock")
+	}
+	if c.PQDefaultBlock != nil {
+		if c.PQTxBlock == nil || c.PQTxBlock.Cmp(c.PQDefaultBlock) >= 0 {
+			return errors.New("pqDefaultBlock requires an earlier pqTxBlock")
+		}
+		if c.PQConsensusBlock == nil {
+			return errors.New("pqDefaultBlock requires PQ consensus to protect migration commitments")
+		}
+		if c.PQMigrationDelayBlocks == 0 {
+			return errors.New("pqDefaultBlock requires a positive pqMigrationDelayBlocks")
+		}
+	}
+	if c.PQRetireLegacyBlock != nil {
+		if c.PQBlock == nil || c.PQDefaultBlock == nil || c.PQDefaultBlock.Cmp(c.PQRetireLegacyBlock) >= 0 {
+			return errors.New("pqRetireLegacyBlock requires the PQ precompile and an earlier pqDefaultBlock")
+		}
+		if c.PQRetireLegacyBlock.Uint64()-c.PQDefaultBlock.Uint64() < c.PQMigrationDelayBlocks {
+			return errors.New("pqRetireLegacyBlock leaves insufficient time to reveal migration commitments")
+		}
+	}
+	return checkBlockForkOrder(append(append(forks, pqForks[:]...), yolo))
+}
+
+func checkBlockForkOrder(forks []blockFork) error {
+	var lastFork blockFork
+	for _, cur := range forks {
 		if lastFork.name != "" {
 			// Next one must be higher number
 			if lastFork.block == nil && cur.block != nil {
@@ -632,6 +749,28 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		if !cur.optional || cur.block != nil {
 			lastFork = cur
 		}
+	}
+	return nil
+}
+
+// CheckPQForkCompatibility rejects changes to PQ rules at or below the stored
+// transaction head. A nil receiver represents a missing chain configuration.
+func (c *ChainConfig) CheckPQForkCompatibility(next *ChainConfig, head *big.Int) error {
+	var previous [6]blockFork
+	if c != nil {
+		previous = c.pqForks()
+	}
+	for i, fork := range next.pqForks() {
+		old := previous[i].block
+		if head == nil && (old != nil || fork.block != nil) {
+			return fmt.Errorf("cannot check %s compatibility: missing block number for head header hash", fork.name)
+		}
+		if isForkIncompatible(old, fork.block, head) {
+			return newCompatError(fork.name, old, fork.block)
+		}
+	}
+	if c != nil && next.IsPQDefault(head) && c.PQMigrationDelayBlocks != next.PQMigrationDelayBlocks {
+		return fmt.Errorf("pqMigrationDelayBlocks changed after pqDefaultBlock (%d to %d)", c.PQMigrationDelayBlocks, next.PQMigrationDelayBlocks)
 	}
 	return nil
 }
@@ -697,10 +836,11 @@ func (err *ConfigCompatError) Error() string {
 // Rules is a one time interface meaning that it shouldn't be used in between transition
 // phases.
 type Rules struct {
-	ChainID                                                 *big.Int
-	IsHomestead, IsEIP150, IsEIP155, IsEIP158               bool
-	IsByzantium, IsConstantinople, IsPetersburg, IsIstanbul bool
-	IsYoloV1                                                bool
+	ChainID                                                                         *big.Int
+	IsHomestead, IsEIP150, IsEIP155, IsEIP158                                       bool
+	IsByzantium, IsConstantinople, IsPetersburg, IsIstanbul                         bool
+	IsYoloV1                                                                        bool
+	IsPQ, IsPQKeyRegistration, IsPQConsensus, IsPQTx, IsPQDefault, IsPQRetireLegacy bool
 }
 
 // Rules ensures c's ChainID is not nil.
@@ -710,15 +850,21 @@ func (c *ChainConfig) Rules(num *big.Int) Rules {
 		chainID = new(big.Int)
 	}
 	return Rules{
-		ChainID:          new(big.Int).Set(chainID),
-		IsHomestead:      c.IsHomestead(num),
-		IsEIP150:         c.IsEIP150(num),
-		IsEIP155:         c.IsEIP155(num),
-		IsEIP158:         c.IsEIP158(num),
-		IsByzantium:      c.IsByzantium(num),
-		IsConstantinople: c.IsConstantinople(num),
-		IsPetersburg:     c.IsPetersburg(num),
-		IsIstanbul:       c.IsIstanbul(num),
-		IsYoloV1:         c.IsYoloV1(num),
+		ChainID:             new(big.Int).Set(chainID),
+		IsHomestead:         c.IsHomestead(num),
+		IsEIP150:            c.IsEIP150(num),
+		IsEIP155:            c.IsEIP155(num),
+		IsEIP158:            c.IsEIP158(num),
+		IsByzantium:         c.IsByzantium(num),
+		IsConstantinople:    c.IsConstantinople(num),
+		IsPetersburg:        c.IsPetersburg(num),
+		IsIstanbul:          c.IsIstanbul(num),
+		IsYoloV1:            c.IsYoloV1(num),
+		IsPQ:                c.IsPQ(num),
+		IsPQKeyRegistration: c.IsPQKeyRegistration(num),
+		IsPQConsensus:       c.IsPQConsensus(num),
+		IsPQTx:              c.IsPQTx(num),
+		IsPQDefault:         c.IsPQDefault(num),
+		IsPQRetireLegacy:    c.IsPQRetireLegacy(num),
 	}
 }

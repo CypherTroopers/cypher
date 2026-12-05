@@ -52,7 +52,7 @@ func (*dummyStatedb) GetRefund() uint64 { return 1337 }
 
 func runTrace(tracer *Tracer) (json.RawMessage, error) {
 	db := &dummyStatedb{}
-	env := vm.NewEVM(vm.Context{BlockNumber: big.NewInt(1)}, db, db, params.TestChainConfig, vm.Config{Debug: true, Tracer: tracer})
+	env := vm.NewEVM(vm.Context{BlockNumber: big.NewInt(1)}, db, params.TestChainConfig, vm.Config{Debug: true, Tracer: tracer})
 
 	contract := vm.NewContract(account{}, account{}, big.NewInt(0), 10000)
 	contract.Code = []byte{byte(vm.PUSH1), 0x1, byte(vm.PUSH1), 0x1, 0x0}
@@ -62,6 +62,37 @@ func runTrace(tracer *Tracer) (json.RawMessage, error) {
 		return nil, err
 	}
 	return tracer.GetResult()
+}
+
+func TestIsPrecompiledPQFork(t *testing.T) {
+	const script = `{
+		step: function() {},
+		fault: function() {},
+		result: function() {
+			return [isPrecompiled(toAddress("c0de")), isPrecompiled(toAddress("09"))];
+		}
+	}`
+	for _, tt := range []struct {
+		height int64
+		want   string
+	}{
+		{449999, "[false,true]"},
+		{450000, "[true,true]"},
+		{450001, "[true,true]"},
+	} {
+		config := *params.MainnetChainConfig
+		config.PQBlock = big.NewInt(450000)
+		tracer, err := New(script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Direct precompile calls can finish without an opcode trace.
+		vm.NewEVM(vm.Context{BlockNumber: big.NewInt(tt.height)}, &dummyStatedb{}, &config, vm.Config{Debug: true, Tracer: tracer})
+		got, err := tracer.GetResult()
+		if err != nil || string(got) != tt.want {
+			t.Errorf("tracer at block %d returned %s, %v, want %s", tt.height, got, err, tt.want)
+		}
+	}
 }
 
 // TestRegressionPanicSlice tests that we don't panic on bad arguments to memory access
@@ -167,7 +198,7 @@ func TestHaltBetweenSteps(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := &dummyStatedb{}
-	env := vm.NewEVM(vm.Context{BlockNumber: big.NewInt(1)}, db, db, params.TestChainConfig, vm.Config{Debug: true, Tracer: tracer})
+	env := vm.NewEVM(vm.Context{BlockNumber: big.NewInt(1)}, db, params.TestChainConfig, vm.Config{Debug: true, Tracer: tracer})
 	contract := vm.NewContract(&account{}, &account{}, big.NewInt(0), 0)
 
 	tracer.CaptureState(env, 0, 0, 0, 0, nil, nil, nil, nil, contract, 0, nil)

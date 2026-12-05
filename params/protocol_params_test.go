@@ -1,6 +1,7 @@
 package params
 
 import (
+	"encoding/json"
 	"math/big"
 	"testing"
 
@@ -46,6 +47,14 @@ func TestMainnetForkHistory(t *testing.T) {
 			t.Errorf("DAO fork unexpectedly active at block %d", test.block)
 		}
 	}
+	beforePQ := MainnetChainConfig.Rules(big.NewInt(389999))
+	atPQ := MainnetChainConfig.Rules(big.NewInt(390000))
+	if beforePQ.IsPQ || beforePQ.IsPQKeyRegistration || !atPQ.IsPQ || !atPQ.IsPQKeyRegistration {
+		t.Fatal("PQ verification and validator key registration must activate at Tx block 390000")
+	}
+	if MainnetChainConfig.IsPQConsensus(big.NewInt(390019)) || !MainnetChainConfig.IsPQConsensus(big.NewInt(390020)) {
+		t.Fatal("dual quorum certificates must be required from Tx block 390020")
+	}
 	wantEIP150Hash := common.HexToHash("0x37865ef3c30acc4149e8dd8d0668451c675dd8426039eeec0d7398f26861708e")
 	if MainnetChainConfig.EIP150Hash != wantEIP150Hash {
 		t.Fatalf("EIP150 hash mismatch: have %s, want %s", MainnetChainConfig.EIP150Hash, wantEIP150Hash)
@@ -68,6 +77,183 @@ func TestIsCypheriumMainnet(t *testing.T) {
 	}
 	if IsCypheriumMainnet(nil, MainnetGenesisHash) {
 		t.Fatal("nil config identified as mainnet")
+	}
+}
+
+func TestPQForkOrder(t *testing.T) {
+	tests := []struct {
+		name        string
+		base        *ChainConfig
+		pqHeights   [4]*big.Int
+		registry    *big.Int
+		keyBlock    *big.Int
+		wantInvalid bool
+	}{
+		{name: "mainnet", base: MainnetChainConfig, pqHeights: [4]*big.Int{big.NewInt(450000)}},
+		{name: "yolo without PQ", base: YoloV1ChainConfig},
+		{name: "independent key block checks", base: MainnetChainConfig, pqHeights: [4]*big.Int{big.NewInt(450000)}, keyBlock: big.NewInt(450001)},
+		{name: "reversed phases", base: MainnetChainConfig, pqHeights: [4]*big.Int{big.NewInt(450001), big.NewInt(450000)}, registry: big.NewInt(449999), wantInvalid: true},
+		{name: "equal independent phases", base: MainnetChainConfig, pqHeights: [4]*big.Int{nil, big.NewInt(450000), big.NewInt(450000)}, registry: big.NewInt(449999)},
+		{name: "dual consensus without registration", base: MainnetChainConfig, pqHeights: [4]*big.Int{nil, big.NewInt(450000)}, wantInvalid: true},
+		{name: "before Istanbul", base: MainnetChainConfig, pqHeights: [4]*big.Int{big.NewInt(182529)}, wantInvalid: true},
+		{name: "out of range", base: MainnetChainConfig, pqHeights: [4]*big.Int{new(big.Int).Lsh(big.NewInt(1), 64)}, wantInvalid: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := *tt.base
+			config.PQBlock, config.PQConsensusBlock, config.PQTxBlock, config.PQDefaultBlock =
+				tt.pqHeights[0], tt.pqHeights[1], tt.pqHeights[2], tt.pqHeights[3]
+			config.KeyBlockValidationBlock = tt.keyBlock
+			config.PQKeyRegistrationBlock = tt.registry
+			if err := config.CheckConfigForkOrder(); (err != nil) != tt.wantInvalid {
+				t.Fatalf("CheckConfigForkOrder() = %v, want invalid=%t", err, tt.wantInvalid)
+			}
+		})
+	}
+}
+
+func TestPQRulesAndJSON(t *testing.T) {
+	config := ChainConfig{}
+	nilJSON, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(nilJSON, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, fork := range config.pqForks() {
+		if _, exists := fields[fork.name]; exists || fork.block != nil {
+			t.Errorf("unset fork %s was unexpectedly specified", fork.name)
+		}
+	}
+
+	config.PQBlock = big.NewInt(450000)
+	config.PQKeyRegistrationBlock = big.NewInt(455000)
+	config.PQConsensusBlock = big.NewInt(460000)
+	config.PQTxBlock = big.NewInt(470000)
+	config.PQDefaultBlock = big.NewInt(480000)
+	config.PQMigrationDelayBlocks = 1000
+	config.PQRetireLegacyBlock = big.NewInt(490000)
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored ChainConfig
+	if err := json.Unmarshal(encoded, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored.PQMigrationDelayBlocks != 1000 {
+		t.Fatal("PQ migration delay did not round-trip")
+	}
+	restoredForks := restored.pqForks()
+	for i, fork := range config.pqForks() {
+		if got := restoredForks[i].block; !configNumEqual(got, fork.block) {
+			t.Errorf("%s after JSON round trip = %v, want %v", fork.name, got, fork.block)
+		}
+	}
+	for _, height := range []*big.Int{
+		nil, big.NewInt(449999), big.NewInt(450000), big.NewInt(450001),
+		big.NewInt(454999), big.NewInt(455000), big.NewInt(455001),
+		big.NewInt(459999), big.NewInt(460000), big.NewInt(460001),
+		big.NewInt(469999), big.NewInt(470000), big.NewInt(470001),
+		big.NewInt(479999), big.NewInt(480000), big.NewInt(480001),
+		big.NewInt(489999), big.NewInt(490000), big.NewInt(490001),
+	} {
+		rules := restored.Rules(height)
+		active := [6]bool{rules.IsPQ, rules.IsPQKeyRegistration, rules.IsPQConsensus, rules.IsPQTx, rules.IsPQDefault, rules.IsPQRetireLegacy}
+		for i, fork := range config.pqForks() {
+			want := height != nil && height.Cmp(fork.block) >= 0
+			if active[i] != want {
+				t.Errorf("%s rule at %v = %t, want %t", fork.name, height, active[i], want)
+			}
+		}
+	}
+}
+
+func TestPQKeyRegistrationForkSchedule(t *testing.T) {
+	previous := *MainnetChainConfig
+	previous.PQKeyRegistrationBlock = nil
+	previous.PQConsensusBlock = nil
+	config := previous
+	config.PQKeyRegistrationBlock = big.NewInt(450000)
+	config.PQConsensusBlock = big.NewInt(450001)
+	if err := config.CheckConfigForkOrder(); err != nil {
+		t.Fatal(err)
+	}
+	if err := previous.CheckPQForkCompatibility(&config, big.NewInt(449999)); err != nil {
+		t.Fatal(err)
+	}
+	if err := previous.CheckPQForkCompatibility(&config, big.NewInt(450000)); err == nil {
+		t.Fatal("accepted a changed registration rule at the saved head")
+	}
+	config.PQConsensusBlock = big.NewInt(450000)
+	if err := config.CheckConfigForkOrder(); err == nil {
+		t.Fatal("allowed registration and dual-signature enforcement at the same height")
+	}
+}
+
+func TestPQMigrationForkSchedule(t *testing.T) {
+	config := *MainnetChainConfig
+	config.PQConsensusBlock = nil
+	config.PQTxBlock = big.NewInt(450000)
+	config.PQDefaultBlock = big.NewInt(450010)
+	config.PQMigrationDelayBlocks = 5
+	if err := config.CheckConfigForkOrder(); err == nil {
+		t.Fatal("migration freeze without PQ consensus was accepted")
+	}
+	config.PQKeyRegistrationBlock = big.NewInt(449998)
+	config.PQConsensusBlock = big.NewInt(449999)
+	if err := config.CheckConfigForkOrder(); err != nil {
+		t.Fatal(err)
+	}
+	changed := config
+	changed.PQTxBlock = config.PQDefaultBlock
+	if err := changed.CheckConfigForkOrder(); err == nil {
+		t.Fatal("freeze without a preceding commitment window was accepted")
+	}
+	changed = config
+	changed.PQMigrationDelayBlocks = 0
+	if err := changed.CheckConfigForkOrder(); err == nil {
+		t.Fatal("freeze without a maturity delay was accepted")
+	}
+	changed.PQMigrationDelayBlocks = 6
+	if err := config.CheckPQForkCompatibility(&changed, big.NewInt(450009)); err != nil {
+		t.Fatalf("could not configure maturity before its schedule became active: %v", err)
+	}
+	if err := config.CheckPQForkCompatibility(&changed, big.NewInt(450010)); err == nil {
+		t.Fatal("changed maturity rule at the saved head")
+	}
+}
+
+func TestPQRetireLegacyFork(t *testing.T) {
+	config := *MainnetChainConfig
+	config.PQBlock = big.NewInt(450000)
+	config.PQKeyRegistrationBlock = big.NewInt(450001)
+	config.PQConsensusBlock = big.NewInt(450002)
+	config.PQTxBlock = big.NewInt(450003)
+	config.PQDefaultBlock = big.NewInt(450005)
+	config.PQMigrationDelayBlocks = 3
+	config.PQRetireLegacyBlock = big.NewInt(450008)
+	if err := config.CheckConfigForkOrder(); err != nil {
+		t.Fatal(err)
+	}
+	if config.Rules(big.NewInt(450007)).IsPQRetireLegacy ||
+		!config.Rules(big.NewInt(450008)).IsPQRetireLegacy ||
+		MainnetChainConfig.IsPQRetireLegacy(big.NewInt(450008)) {
+		t.Fatal("retirement did not respect its configured height")
+	}
+	changed := config
+	changed.PQRetireLegacyBlock = big.NewInt(450007)
+	if err := changed.CheckConfigForkOrder(); err == nil {
+		t.Fatal("cutoff closed before the last eligible commitment could mature")
+	}
+	changed.PQRetireLegacyBlock = big.NewInt(450009)
+	if err := config.CheckPQForkCompatibility(&changed, big.NewInt(450007)); err != nil {
+		t.Fatalf("future schedule change: %v", err)
+	}
+	if err := config.CheckPQForkCompatibility(&changed, big.NewInt(450008)); err == nil {
+		t.Fatal("retirement schedule was changed after activation")
 	}
 }
 

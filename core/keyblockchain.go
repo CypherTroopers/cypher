@@ -17,6 +17,7 @@ import (
 	"github.com/cypherium/cypher/ethdb"
 	"github.com/cypherium/cypher/event"
 	"github.com/cypherium/cypher/log"
+	"github.com/cypherium/cypher/metrics"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/rlp"
@@ -26,6 +27,7 @@ import (
 var (
 	ErrNoKeyGenesis   = errors.New("Genesis not found in key block chain")
 	ErrNoGenCommittee = errors.New("Genesis not found in db")
+	headKeyBlockGauge = metrics.NewRegisteredGauge("chain/head/keyblock", nil)
 )
 
 type KeyBlockChain struct {
@@ -165,6 +167,9 @@ func (kbc *KeyBlockChain) CurrentBlockN() uint64 {
 }
 func (kbc *KeyBlockChain) CurrentBlockStore(block *types.KeyBlock) {
 	kbc.currentBlock.Store(block)
+	if block != nil && metrics.Enabled {
+		headKeyBlockGauge.Update(int64(block.NumberU64()))
+	}
 }
 
 // GetKeyHeaderByHash retrieves a block header from the database by hash, caching it if
@@ -216,7 +221,7 @@ func (kbc *KeyBlockChain) loadLastState() error {
 	}
 
 	// Everything seems to be fine, set as the head block
-	kbc.currentBlock.Store(currentBlock)
+	kbc.CurrentBlockStore(currentBlock)
 	// Restore the last known head header
 	currentHeader := currentBlock.Header()
 	if head := rawdb.ReadHeadHeaderHash(kbc.db); head != (common.Hash{}) {
@@ -245,22 +250,109 @@ func (kbc *KeyBlockChain) insert(block *types.KeyBlock) error {
 	rawdb.WriteKeyBlockHash(kbc.db, block.Hash(), block.NumberU64())
 	rawdb.WriteHeadKeyBlockHash(kbc.db, block.Hash())
 
-	kbc.currentBlock.Store(block)
+	kbc.CurrentBlockStore(block)
 	kbc.khc.SetCurrentHeader(block.Header())
 
 	return nil
 }
 
 func (kbc *KeyBlockChain) InsertBlockFromData(data []byte) error {
-	b := types.DecodeToKeyBlock(data)
+	return kbc.insertEmbeddedKeyBlock(types.DecodeToKeyBlock(data))
+}
+
+func (kbc *KeyBlockChain) insertEmbeddedKeyBlock(b *types.KeyBlock) error {
 	if b == nil {
-		log.Error("InsertBlockFromData DecodeToKeyBlock return nil")
+		return errors.New("invalid embedded key block")
 	}
 	_, err := kbc.insert_Chain(types.KeyBlocks{b})
 	if err != nil {
 		kbc.candidatePool.ClearObsolete(b.Number())
 	}
 	return err
+}
+
+// validateEmbeddedKeyBlock checks the committee transition before the containing
+// transaction block can be written. The transaction block's QC covers KeyInfo.
+func (kbc *KeyBlockChain) validateEmbeddedKeyBlock(block *types.Block) error {
+	_, err := kbc.deriveEmbeddedCommittee(block, types.DecodeToKeyBlock(block.KeyInfo()), nil)
+	return err
+}
+
+func (kbc *KeyBlockChain) deriveEmbeddedCommittee(block *types.Block, keyBlock *types.KeyBlock, domain *bftview.PQKeyDomain) (*bftview.Committee, error) {
+	if kbc == nil {
+		return nil, errors.New("embedded key block validation requires the key chain")
+	}
+	if keyBlock == nil || !keyBlock.Number().IsUint64() || keyBlock.NumberU64() == 0 {
+		return nil, errors.New("invalid embedded key block")
+	}
+	switch keyBlock.BlockType() {
+	case types.PowReconfig, types.TimeReconfig, types.PaceReconfig, types.PacePowReconfig:
+	case types.PQKeyRegistration:
+		if domain == nil || keyBlock.T_Number() != block.NumberU64()-1 {
+			return nil, errors.New("invalid PQ registration height")
+		}
+	default:
+		return nil, fmt.Errorf("unsupported embedded key block type %d", keyBlock.BlockType())
+	}
+	if keyBlock.ParentHash() != block.KeyHash() {
+		return nil, errors.New("embedded key block parent differs from QC committee")
+	}
+	previous := keyBlock.NumberU64() - 1
+	if !rawdb.HasKeyBlockBody(kbc.db, keyBlock.ParentHash(), previous) {
+		return nil, types.ErrUnknownAncestor
+	}
+	raw, err := kbc.db.Get(rawdb.CommitteeKey(previous, keyBlock.ParentHash()))
+	if err != nil {
+		return nil, fmt.Errorf("read previous key block committee: %w", err)
+	}
+	var parent bftview.Committee
+	if err := rlp.DecodeBytes(raw, &parent); err != nil {
+		return nil, fmt.Errorf("decode previous key block committee: %w", err)
+	}
+	for _, member := range parent.List {
+		if member == nil {
+			return nil, errors.New("previous key block committee contains an empty member")
+		}
+	}
+	if keyBlock.BlockType() == types.PQKeyRegistration {
+		next, err := parent.PQRegistrationCommittee(keyBlock, domain)
+		if err != nil {
+			return nil, err
+		}
+		if next.RlpHash() != keyBlock.CommitteeHash() {
+			return nil, errors.New("invalid PQ registration committee commitment")
+		}
+		return next, nil
+	}
+	var newNode *common.Cnode
+	if keyBlock.HasNewNode() {
+		newNode = &common.Cnode{CoinBase: keyBlock.InAddress(), Public: keyBlock.InPubKey()}
+	}
+	committee, outgoing := parent.Derive(keyBlock, newNode)
+	if committee == nil || (keyBlock.HasNewNode() && outgoing == nil) || committee.RlpHash() != keyBlock.CommitteeHash() {
+		return nil, errors.New("invalid embedded key block committee commitment")
+	}
+	if domain != nil {
+		leader := committee.Leader()
+		if leader.Public != keyBlock.LeaderPubKey() || leader.CoinBase != keyBlock.LeaderAddress() {
+			return nil, errors.New("invalid leader in committee rotation")
+		}
+		incomingKey := keyBlock.InPubKey()
+		if keyBlock.HasNewNode() {
+			var err error
+			incomingKey, err = bftview.CandidateMemberKey(incomingKey)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if committee.In().Public != incomingKey || committee.In().CoinBase != keyBlock.InAddress() {
+			return nil, errors.New("invalid incoming member in committee rotation")
+		}
+		if outgoing != nil && (outgoing.Public != keyBlock.OutPubKey() || outgoing.CoinBase != keyBlock.OutAddress(1)) {
+			return nil, errors.New("invalid outgoing member in committee rotation")
+		}
+	}
+	return committee, nil
 }
 
 // InsertChain attempts to insert the given batch of key blocks in to the keyblock

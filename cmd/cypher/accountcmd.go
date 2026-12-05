@@ -152,6 +152,25 @@ password to file or expose in any other way.
 `,
 			},
 			{
+				Name:      "pq-keygen",
+				Usage:     "Add an ML-DSA-44 key to a validator account",
+				ArgsUsage: "<address>",
+				Action:    utils.MigrateFlags(accountPQKeygen),
+				Flags: []cli.Flag{
+					utils.DataDirFlag,
+					utils.KeyStoreDirFlag,
+					utils.PasswordFileFlag,
+					utils.LightKDFFlag,
+				},
+				Description: `
+    cypher account pq-keygen <address>
+
+Prompts for the passphrase of an existing Ed25519 validator account and
+adds its encrypted ML-DSA-44 key. Prints the public key. If the account
+already has a PQ key, prints the same public key without rewriting the file.
+`,
+			},
+			{
 				Name:      "unlock",
 				Usage:     "unlock a account and print the public key",
 				Action:    utils.MigrateFlags(unlockFileAccount),
@@ -362,6 +381,38 @@ func accountCreate25519(ctx *cli.Context) error {
 	fmt.Printf("- You must NEVER share the secret key with anyone! The key controls access to your funds!\n")
 	fmt.Printf("- You must BACKUP your key file! Without the key, it's impossible to access account funds!\n")
 	fmt.Printf("- You must REMEMBER your password! Without the password, it's impossible to decrypt the key!\n\n")
+	return nil
+}
+
+func accountPQKeygen(ctx *cli.Context) error {
+	if len(ctx.Args()) != 1 || !common.IsHexAddress(ctx.Args().First()) {
+		return fmt.Errorf("provide one validator account address")
+	}
+	cfg := gethConfig{Node: defaultNodeConfig()}
+	if file := ctx.GlobalString(configFileFlag.Name); file != "" {
+		if err := loadConfig(file, &cfg); err != nil {
+			return err
+		}
+	}
+	utils.SetNodeConfig(ctx, &cfg.Node)
+	scryptN, scryptP, keydir, err := cfg.Node.AccountConfig()
+	if err != nil {
+		return err
+	}
+	if keydir == "" {
+		return fmt.Errorf("provide a local keystore using --datadir or --keystore")
+	}
+	ks := keystore.NewKeyStore(keydir, scryptN, scryptP)
+	account, err := ks.Find(accounts.Account{Address: common.HexToAddress(ctx.Args().First())})
+	if err != nil {
+		return err
+	}
+	passphrase := utils.GetPassPhraseWithList("Enter the validator account passphrase.", false, 0, utils.MakePasswordList(ctx))
+	publicKey, err := ks.GenerateMLDSAKey(account, passphrase)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("ML-DSA-44 public key: 0x%x\n", publicKey.Bytes())
 	return nil
 }
 

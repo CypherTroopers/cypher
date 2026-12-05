@@ -8,13 +8,13 @@ Please open 8000,6000,9090,7100 ports for UDP and TCP rule for VPS.
 
 Go version
 --
-To build the source,you need to install Go 1.26.2.
+Install Go 1.27 or newer to build the source.
  ```
-wget https://dl.google.com/go/go1.26.2.linux-amd64.tar.gz
-tar -C /usr/local -zxvf go1.26.2.linux-amd64.tar.gz
+wget https://dl.google.com/go/go1.27.3.linux-amd64.tar.gz
+tar -C /usr/local -zxvf go1.27.3.linux-amd64.tar.gz
  ```
 
-This repository uses Go modules and declares Go 1.26.2 as its toolchain.
+The Go module declares Go 1.27.0 as its minimum version.
 If `GO111MODULE=off` was previously saved globally, remove that override once:
 
 ```
@@ -204,6 +204,260 @@ Stop the to find candidate to take part in consensus.
 More APIs
 ---
 [ref eth apis](https://geth.ethereum.org/docs)
+
+## Post-quantum rollout status
+
+| Phase | Implementation and verification |
+| --- | --- |
+| P0 — Wallet verification and transport | A 21-node local rehearsal activated the ML-DSA-44 precompile and verified the fork boundary. The reference wallet passed integration tests. Committee transport uses ML-KEM-768 with X25519, and hybrid RLPx combines ML-KEM-768 with secp256k1 ECDHE. |
+| P1 — Validator dual signing | All 21 validators registered their ML-DSA-44 keys in the local rehearsal. Every node verified the same BLS and ML-DSA-44 quorum certificates at and after the activation boundary. |
+| P2 — Native PQ transactions and balance migration | Native ML-DSA-44 transactions and the ECDSA commitment and reveal migration passed separate network rehearsals. STARK aggregation is still under evaluation. |
+| P3 — PQ signatures by default | A separate 21-node rehearsal verified ML-DSA-only HotStuff consensus, the ordinary ECDSA spending freeze, and historical synchronization. |
+| P4 — Retire legacy authentication for new activity | A separate 21-node rehearsal verified PQ node identities, peer authentication, and the legacy cutoff. Historical verification continues under each block's original rules. |
+
+The existing local chain has exercised P0 and P1. P2 through P4 were
+exercised on separate rehearsal networks. Production heights and migration
+windows require a release decision. FN-DSA is still pending.
+
+## Post-quantum wallet reference
+
+`contracts/pqwallet/wallet.sol` contains an ML-DSA-44 wallet and a CREATE2 factory.
+The wallet can authorize native transfers and contract calls once the chain's
+`PQBlock` enables the verifier at `0xc0de`. The wallet keeps its public key in
+contract storage and uses a standard 20-byte contract address.
+
+1. Deploy `PQWalletFactory` from the bytecode in `contracts/pqwallet/compiled.json`.
+   Call `computeAddress(publicKey, salt)` with the 1,312-byte public key and a
+   32-byte salt. Call `deploy(publicKey, salt)` on the same factory. Include
+   native funds in the deployment or send them to the resulting wallet address.
+2. Read the wallet's `nonce()` and call
+   `executionDigest(nonce, to, value, data)`. Sign the returned 32 bytes with
+   pure ML-DSA-44 and the context bytes `CPH-PQW-v1`. The digest binds the action
+   to the chain ID, wallet address, nonce, recipient, value, and call data.
+3. Submit `execute(to, value, data, signature)` with the 2,420-byte signature.
+   The ECDSA account submitting the transaction pays gas, and `value` is debited
+   from the wallet. The wallet nonce advances on success. A reverting target
+   leaves the nonce and the wallet balance as they were before the call.
+
+Rebuild the ABI and bytecode from the repository root with Solidity 0.8.19.
+
+```sh
+solc --evm-version istanbul --optimize --optimize-runs 200 --metadata-hash none \
+  --combined-json abi,bin contracts/pqwallet/wallet.sol > contracts/pqwallet/compiled.json
+go test ./contracts/pqwallet
+```
+
+## Validator ML-DSA-44 key setup
+
+```sh
+cypher --datadir /path/to/validator account pq-keygen <validator-address>
+```
+
+Use the address of an existing Ed25519 validator account and enter its
+current passphrase. The command prints the 1,312-byte ML-DSA-44 public key
+for registration. Repeating the command prints the same public key.
+
+The private seed is stored in the account's encrypted key file under
+`mldsacrypto`, using scrypt and AES-256-GCM with a separate salt and nonce.
+The existing address and encrypted Ed25519 key are preserved when enrolling.
+Keep an encrypted backup of the updated file. Use the updated binary when
+changing the passphrase or exporting the account so the backup retains both
+keys.
+
+### Register validator keys on-chain
+
+Schedule `pqKeyRegistrationBlock` at a transaction-block height before
+`pqConsensusBlock`. On each validator, use its local Unix IPC to obtain the
+public proof with `miner.validatorPQProof(address, passphrase)`. The proof
+binds both keys and the validator's coinbase to the transaction genesis
+and chain ID.
+
+Collect the proofs for unregistered members and submit the array using
+`miner.stagePQKeys(proofs)` on the nodes that may propose the registration.
+Each submission stages a batch of up to 21 proofs in that node's memory.
+After the start height, its next proposal can include the batch in one
+key block. The finalized block upgrades the roster entries to `pq1:`
+and preserves the validators and their coinbases and network addresses.
+Check the result with `eth_committeeMembers` before scheduling dual
+quorum certificates. A sync node can reconstruct the roster from the
+registration block.
+
+During the registration window, a candidate miner with an ML-DSA-44 key
+presents its proof as part of the proof-of-work candidate. Legacy
+candidates are accepted during that window. Once the scheduled
+`pqConsensusBlock` is active, new candidates must carry both proofs.
+
+### Optional post-quantum HotStuff votes
+
+After registration, a validator with the matching keystore key adds an
+ML-DSA-44 signature to its HotStuff Prepare vote. `miner.start` loads the
+key using the validator's passphrase. A replica begins sending the
+signature when the committee for its vote includes the registered key.
+
+The vote digest binds the transaction genesis, chain ID, signing key
+block, transaction height, and exact proposal bytes. Key-state and
+transaction-state signatures use the ML-DSA contexts `CPH-HS-K-v1` and
+`CPH-HS-T-v1`, respectively. The leader verifies the optional signature
+against the registered key and keeps valid signatures in signer order. From
+`pqConsensusBlock`, both BLS and ML-DSA-44 are required for the NewView and
+Decide quorums.
+
+### Enable ML-DSA authentication for rnet
+
+After all current validators have registered their keys, restart them together
+with `--rnet.pqauth` and load their validator accounts with `miner.start`.
+This setting enables the v2 rnet handshake. It retains ML-KEM-768 and X25519
+for encryption and authenticates committee traffic using the registered
+ML-DSA-44 keys. The transcript binds the transaction genesis and chain ID.
+The handshake rejects BLS-only peers and plaintext. Sessions are checked
+against the current roster when carrying messages, including after a rotation.
+
+Candidate miners using v2 can still answer encrypted reachability checks
+before they join the committee. Consensus traffic requires registered keys at
+both endpoints. Nodes without the flag continue to use the v1 transport.
+Block synchronization over devp2p uses its existing independent connection.
+
+### Native ML-DSA transactions
+
+`pqTxBlock` activates transaction type `0x50`. A funded native ML-DSA-44
+account pays its own fees and can transfer value, call contracts, or deploy
+contracts. Use `types.PQAddress` to derive the 20-byte account address and
+`types.SignPQTransaction` to sign a transaction offline. Submit it with
+`ethclient.SendTransaction` or send the raw bytes to `eth_sendRawTransaction`.
+
+The raw format is `0x50 || RLP([chainId, nonce, gasPrice, gas, to, value,
+input, paramId, publicKey, signature])`. Contract creation uses an empty `to`.
+The parameter ID is `0x02`, the public key is 1,312 bytes, and the signature
+is 2,420 bytes. Sign `Keccak256(0x50 || RLP(the same list without signature))`
+using pure ML-DSA-44 with context `CPH-PQTX-v1`. The sender address uses the
+last 20 bytes of `Keccak256("CPH-PQ-ADDR-v1" || 0x02 || publicKey)`.
+
+The fixed signature overhead is 277,776 gas. Add it to the ordinary
+execution estimate from `eth_estimateGas`. A plain transfer uses 298,776 gas.
+The pool accepts the type when the next transaction block reaches the fork.
+RPC transaction responses provide `type`, `chainId`, `paramId`, `publicKey`,
+and `signature`. Receipts for this type carry `type: "0x50"`. Raw transaction
+RPCs return the same envelope used by `eth_sendRawTransaction`.
+
+### ECDSA balance migration
+
+During the window from `pqTxBlock` through the block before `pqDefaultBlock`,
+users can move funds with a regular legacy transfer to their native PQ address.
+The protocol also supports preparing a recovery before the freeze and claiming
+the remaining native balance after it. Set `pqDefaultBlock` only after PQ
+consensus is scheduled and the migration window and `pqMigrationDelayBlocks`
+have been announced. The delay counts transaction blocks. The node rejects a
+change to that delay after the freeze has taken effect.
+
+For commit and reveal, use a funded ML-DSA-44 destination account for both
+fees. The user performs the following steps with their own keys.
+
+1. Generate a private, cryptographically random 32-byte salt. Offline, use
+   `types.SignPQMigrationProof` with the old ECDSA key, chain ID, destination
+   address, and salt. Save the exact proof privately. It contains the old
+   uncompressed public key (65 bytes), salt (32), and ECDSA signature (65).
+2. Derive the commitment with `types.PQMigrationCommitment`. Use the
+   destination's ML-DSA key with `types.SignPQMigrationCommit` and submit
+   `0x51` before the freeze. This transaction publishes only the commitment
+   and the destination's ordinary ML-DSA transaction fields.
+3. Wait until the freeze block has finalized and the chain has reached at
+   least the commitment's block height plus `pqMigrationDelayBlocks`. Use
+   `types.SignPQMigrationReveal` with the same destination key and the saved
+   proof. Submit `0x52`. The protocol consumes its commitment and transfers
+   the old account's remaining native balance in one state transition.
+
+Both types use the `0x50` payload layout with their own type byte, zero value,
+and the system address `0x000000000000000000000000000000000000c0df` as `to`.
+The input is the 32-byte commitment for `0x51` and the saved proof for `0x52`.
+The transaction and receipt envelopes use the typed encoding in [EIP-2718](https://eips.ethereum.org/EIPS/eip-2718).
+The type byte is included when signing the ML-DSA transaction. The old key signs
+`Keccak256(0x52 || RLP(["CPH-MIG-REVEAL-v1", chainId, destination, salt]))`.
+The commitment is `Keccak256("CPH-MIG-v1" || source || destination || proof)`.
+`types.PQMigrationCommitSlot` and `types.PQMigrationCompletedSlot` give the
+keys to query with `eth_getStorageAt` at the system address. Registration
+stores the commitment height plus one. A consumed entry is zero and a migrated
+source's completed flag is one. At the current gas schedule, the maximum
+intrinsic gas is 320,952 for a Commit and 337,792 for a Reveal.
+
+The prior commitment only protects a destination if nobody could produce a
+competing proof before the freeze. An exposed public key alone cannot create a
+valid commitment because the commitment includes the secret ECDSA proof. A
+compromised private key can authorize a competing commitment while the window
+is open. The rule covers the native balance of an ECDSA account without code.
+Token balances, NFTs and contract ownership need their own migrations. Update
+payment destinations after migration. Each old address can reveal successfully
+once.
+
+### PQ default fork
+
+`pqDefaultBlock` is a transaction block height. Starting at that height,
+HotStuff uses the registered ML-DSA-44 keys for NewView and Prepare votes,
+the leader's Prepare signature, and the Decide certificate. The block
+certificate keeps the v2 envelope with a zero BLS length and one ML-DSA
+signature per selected signer. Blocks from prior phases retain their
+original BLS or dual-signature verification rules. Ordinary ECDSA
+transactions and new migration commitments freeze at the same height.
+Valid pre-freeze commitments can still be revealed by a PQ fee payer.
+
+Committee connections require authenticated rnet v2 as soon as the node's
+next transaction block is at the fork height. Established sessions without
+ML-DSA authentication are rejected and replaced when traffic resumes.
+Register the ML-DSA keys and load the validator accounts before the cutover.
+When the chain schedules `pqDefaultBlock`, full nodes require hybrid ML-KEM
+on RLPx from startup so block synchronization is ready before the cutover.
+
+RLPx and peer discovery still use secp256k1 node identities. Validator
+admission still uses the chain-bound BLS and ML-DSA key-possession proof.
+The EVM still provides its existing `ecrecover` and BN256 precompiles.
+These paths are outside the PQ-only HotStuff certificate rule.
+
+### Retiring legacy authentication for new blocks
+
+`pqRetireLegacyBlock` is a transaction block height after `pqDefaultBlock`.
+Allow time for users to claim prior migration commitments before scheduling
+it. From that height, the chain rejects Reveal transactions and requires
+ML-DSA-only ownership proofs for new committee candidates. Registered committee
+members retain their existing roster identifiers and ML-DSA keys. The legacy
+registration batch closes. EVM calls to `ecrecover` and the three BN256
+precompiles fail explicitly, so inventory and migrate affected contracts
+before enabling the rule. Historical blocks keep their original verification
+and EVM rules during full sync.
+
+Before distributing a schedule, call `admin.preparePQPeer()` over each node's
+local IPC. It creates or loads the independent ML-DSA node key and returns a
+`pqenode://<id>@<ip>:<tcp-port>` endpoint. Keep a backup of the private
+`nodekey-mldsa` in the instance directory, and distribute the public endpoints
+used by the static, trusted and bootstrap peer lists.
+For inbound discovery, configure the advertised IP with an explicit listen IP
+or `--nat extip:<ip>`.
+
+Nodes with a retirement schedule use mutual ML-DSA authentication and hybrid
+ML-KEM-768 plus X25519 in TLS 1.3 from startup. Schedule the networking restart
+together so peers use the provisioned identities. Peer discovery exchanges
+signed endpoint records inside these authenticated connections. It starts
+from known PQ endpoints, and it does not open the legacy UDP discovery ports.
+`--nodiscover` limits the node to manually configured peers. The original
+secp256k1 node key does not derive the PQ identity.
+
+## Post-quantum monitoring
+
+Start the node with `--metrics --metrics.addr 127.0.0.1 --metrics.port 6060`.
+Use a distinct metrics port for each node on the same host. The server exposes
+JSON at `/debug/metrics` and Prometheus text at `/debug/metrics/prometheus`.
+Prometheus metric names use underscores in place of slashes.
+
+| Metric | What to monitor |
+|---|---|
+| `chain/head/block`, `chain/head/keyblock` | Local canonical transaction and key block heights. Alert on a stalled transaction head during expected block production when it stays unchanged for three times the usual interval. |
+| `chain/head/signinfo/{signature,mask}/bytes` | Signature and signer bitmap sizes at the current transaction head. |
+| `p2p/rlpx/peers/{hybrid,legacy}`, `rnet/kcp/sessions/{hybrid,legacy}` | Active devp2p peers and registered rnet sessions by negotiated transport. Rnet may have multiple sessions to one peer. |
+| `p2p/rlpx/handshake/{hybrid,legacy,failed}`, `rnet/kcp/handshake/{hybrid,legacy,failed}` | Local negotiation outcomes for each transport. Divide the increase in failures by the increase in all three counters over the same interval. An rnet fallback contributes one outcome and increments `rnet/kcp/handshake/fallback`. An outbound legacy KCP selection can be counted before the remote responds. |
+| `p2p/rlpx/handshake/{pq_required,invalid_pq_extension}`, `p2p/rlpx/hello/failed` | Strict-policy rejections, malformed PQ extensions, and failed devp2p Hello exchanges after encryption negotiation. |
+| `rnet/kcp/handshake/{pq_required,listener_busy}`, `rnet/kcp/pq/{identity_rejected,records_rejected}` | Strict-policy rejections, accepts dropped at the handshake concurrency limit, failed PQ identity checks, and rejected encrypted records. |
+| `rnet/kcp/handshake/mldsa` | Successful v2 handshakes in which both endpoints proved their registered ML-DSA identity. This is a subset of the hybrid handshakes. |
+| `consensus/hotstuff/view_changes/timeout`, `consensus/hotstuff/{high_qc/invalid,decide_qc/invalid,vote/invalid,prepare/invalid_leader}`, `chain/validation/signature/invalid` | Pacemaker view changes triggered by timeouts and rejected HotStuff proofs or imported block signatures. |
+| `consensus/hotstuff/pq_vote/{sent,valid,invalid}` | Optional ML-DSA-44 Prepare votes sent, accepted into a leader's vote collection, or rejected by its PQ check. |
+| `evm/precompile/mldsa44/{calls,valid,invalid_signature,malformed_input,out_of_gas,gas}` | Node-local precompile calls by outcome and cumulative gas charged by the verifier's own schedule. Calls include block execution, replay and RPC simulation. The gas counter excludes calldata, gas burned on exceptional halts beyond the verifier charge, and calls that fail the precompile gas check. |
 
 Example scripts to run cypher quickly
 ---

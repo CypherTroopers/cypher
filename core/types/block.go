@@ -133,6 +133,12 @@ func (h *Header) SetSignInfoNull() {
 
 var headerSize = common.StorageSize(reflect.TypeOf(Header{}).Size())
 
+const (
+	// MaxSignInfoSignatureSize also bounds the HotStuff wire certificate.
+	MaxSignInfoSignatureSize  = 128 * 1024
+	maxSignInfoExceptionsSize = 1024
+)
+
 // Size returns the approximate memory used by all internal contents. It is used
 // to approximate and limit the memory consumption of various caches.
 func (h *Header) Size() common.StorageSize {
@@ -155,6 +161,12 @@ func (h *Header) SanityCheck() error {
 	}
 	if eLen := len(h.Extra); eLen > 100*1024 {
 		return fmt.Errorf("too large block extradata: size %d", eLen)
+	}
+	if size := len(h.SignInfo.Signature); size > MaxSignInfoSignatureSize {
+		return fmt.Errorf("too large signinfo signature: size %d", size)
+	}
+	if size := len(h.SignInfo.Exceptions); size > maxSignInfoExceptionsSize {
+		return fmt.Errorf("too large signinfo exceptions: size %d", size)
 	}
 	return nil
 }
@@ -373,7 +385,7 @@ func (b *Block) ReceiptHash() common.Hash { return b.header.ReceiptHash }
 func (b *Block) UncleHash() common.Hash   { return b.header.UncleHash }
 func (b *Block) Extra() []byte            { return common.CopyBytes(b.header.Extra) }
 
-//---------------------------------------------------------------------------------------------
+// ---------------------------------------------------------------------------------------------
 func (b *Block) KeyHash() common.Hash { return b.header.KeyHash }
 func (b *Block) KeyInfo() []byte      { return b.header.KeyInfo }
 func (b *Block) BlockType() uint8     { return b.header.BlockType }

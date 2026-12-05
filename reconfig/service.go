@@ -17,7 +17,11 @@
 package reconfig
 
 import (
+	"bytes"
+	"crypto/mldsa"
+	"errors"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,9 +31,11 @@ import (
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/core"
 	"github.com/cypherium/cypher/core/types"
+	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/crypto/bls"
 	"github.com/cypherium/cypher/event"
 	"github.com/cypherium/cypher/log"
+	"github.com/cypherium/cypher/metrics"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/reconfig/hotstuff"
@@ -46,6 +52,19 @@ type bestCandidateInfo struct {
 	KeyHash   common.Hash
 	KeyNumber uint64
 }
+type rnetCredentials struct {
+	bls      *bls.SecretKey
+	public   []byte
+	pq       *mldsa.PrivateKey
+	pqPublic []byte
+}
+
+type rnetRoster struct {
+	hash      common.Hash
+	committee *bftview.Committee
+	members   []network.PQAuthMember
+}
+
 type cachedCommitteeInfo struct {
 	keyHash   common.Hash
 	keyNumber uint64
@@ -82,7 +101,7 @@ func (msg *networkMsg) GetCommittee() *bftview.Committee {
 	return mb
 }
 
-//Service work for protcol
+// Service work for protcol
 type Service struct {
 	netService *netService
 	bc         *core.BlockChain
@@ -92,6 +111,8 @@ type Service struct {
 	txPool     *core.TxPool
 
 	protocolMng *hotstuff.HotstuffProtocolManager
+	rnetKey     atomic.Pointer[rnetCredentials]
+	rnetRoster  atomic.Pointer[rnetRoster]
 
 	lastCmInfoMap   map[common.Hash]*cachedCommitteeInfo
 	muCommitteeInfo sync.Mutex
@@ -137,13 +158,18 @@ func newService(sName, sIp string, chainConfig *params.ChainConfig, backend *Rec
 	s.pacetMakerTimer = newPaceMakerTimer(chainConfig, s, backend)
 
 	bftview.SetCommitteeConfig(backend.ChainDb(), backend.KeyBlockChain(), s)
+	s.netService.server.Router.SetPQIdentity(s)
+	s.netService.server.Router.SetPQAuthActivation(func() bool {
+		// Authenticate the first post-fork voting round before its block exists.
+		return s.IsPQDefault(s.bc.CurrentBlock().NumberU64() + 1)
+	})
 
 	go s.handleHotStuffMsg()
 	go s.handleCommitteeMsg()
 	return s
 }
 
-//OnNewView --------------------------------------------------------------------------
+// OnNewView --------------------------------------------------------------------------
 func (s *Service) OnNewView(data []byte, extraes [][]byte) error { //buf is snapshot, //verify repla' block before newview
 	view := bftview.DecodeToView(data)
 	log.Info("OnNewView..", "txNumber", view.TxNumber, "keyNumber", view.KeyNumber)
@@ -175,7 +201,7 @@ func (s *Service) CurrentN() uint64 {
 	return curView.TxNumber + 1
 }
 
-//CurrentState call by hotstuff
+// CurrentState call by hotstuff
 func (s *Service) CurrentState() ([]byte, string, uint64) { //recv by onnewview
 	curView := s.GetCurrentView()
 	leaderID := ""
@@ -195,7 +221,7 @@ func (s *Service) CurrentState() ([]byte, string, uint64) { //recv by onnewview
 	return curView.EncodeToBytes(), leaderID, curView.TxNumber + 1
 }
 
-//GetExtra call by hotstuff
+// GetExtra call by hotstuff
 func (s *Service) GetExtra() []byte {
 	best := s.keyService.getBestCandidate(true)
 	if best == nil {
@@ -204,7 +230,7 @@ func (s *Service) GetExtra() []byte {
 	return best.EncodeToBytes()
 }
 
-//GetPublicKey call by hotstuff
+// GetPublicKey call by hotstuff
 func (s *Service) GetPublicKey() []*bls.PublicKey {
 	keyblock := s.kbc.CurrentBlock()
 	keyNumber := keyblock.NumberU64()
@@ -213,6 +239,159 @@ func (s *Service) GetPublicKey() []*bls.PublicKey {
 		return nil
 	}
 	return c.ToBlsPublicKeys(keyblock.Hash())
+}
+
+func (s *Service) IsPQConsensus(height uint64) bool {
+	return s.bc.Config().IsPQConsensus(new(big.Int).SetUint64(height))
+}
+
+func (s *Service) IsPQDefault(height uint64) bool {
+	return s.bc.Config().IsPQDefault(new(big.Int).SetUint64(height))
+}
+
+// PQVoteCommittee resolves keys from the canonical committee committed by
+// this view's key block, even if the current view has already advanced.
+func (s *Service) PQVoteCommittee(viewState []byte, txHeight uint64) *hotstuff.PQVoteCommittee {
+	config := s.bc.Config()
+	if !config.IsPQKeyRegistration(new(big.Int).SetUint64(txHeight)) || txHeight == 0 {
+		return nil
+	}
+	view := bftview.DecodeToView(viewState)
+	if view == nil || view.TxNumber != txHeight-1 {
+		return nil
+	}
+	keyBlock := s.kbc.GetBlockByNumber(view.KeyNumber)
+	if keyBlock == nil || keyBlock.Hash() != view.KeyHash || keyBlock.CommitteeHash() != view.CommitteeHash {
+		return nil
+	}
+	committee := bftview.LoadMember(view.KeyNumber, view.KeyHash, false)
+	if committee == nil || view.LeaderIndex >= uint(len(committee.List)) {
+		return nil
+	}
+	keys := make(map[string][]byte, len(committee.List))
+	for _, member := range committee.List {
+		if member == nil {
+			return nil
+		}
+		blsKey, pqKey, err := bftview.ParseMemberKey(member.Public)
+		if err == nil && len(pqKey) != 0 {
+			keys[string(blsKey)] = pqKey
+		}
+	}
+	leader, _, err := bftview.ParseMemberKey(committee.List[view.LeaderIndex].Public)
+	if err != nil || committee.RlpHash() != keyBlock.CommitteeHash() {
+		return nil
+	}
+	return &hotstuff.PQVoteCommittee{
+		Domain:     hotstuff.NewPQVoteDomain(s.bc.Genesis().Hash(), config.ChainID, keyBlock.Hash()),
+		PublicKeys: keys,
+		LeaderBLS:  leader,
+	}
+}
+
+// LocalBLS snapshots the signer without taking the consensus locks. A
+// HotStuff send may already hold those locks while negotiating the connection.
+func (s *Service) LocalBLS() ([]byte, func([]byte) []byte) {
+	keys := s.rnetKey.Load()
+	if keys == nil {
+		return nil, nil
+	}
+	for _, member := range s.CommitteeBLS() {
+		if bytes.Equal(member.PublicKey, keys.public) {
+			return keys.public, func(digest []byte) []byte {
+				if sig := keys.bls.SignHash(digest); sig != nil {
+					return sig.Serialize()
+				}
+				return nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+// CommitteeBLS reads a single roster snapshot from the current key block.
+func (s *Service) CommitteeBLS() []network.PQMember {
+	block := s.kbc.CurrentBlock()
+	if block == nil {
+		return nil
+	}
+	committee := bftview.LoadMember(block.NumberU64(), block.Hash(), false)
+	if committee == nil {
+		return nil
+	}
+	members := make([]network.PQMember, 0, len(committee.List))
+	for _, member := range committee.List {
+		if member == nil {
+			continue
+		}
+		if public, _, err := bftview.ParseMemberKey(member.Public); err == nil {
+			members = append(members, network.PQMember{Address: member.Address, PublicKey: public})
+		}
+	}
+	return members
+}
+
+func (s *Service) LocalMLDSA() ([]byte, []byte, *mldsa.PrivateKey) {
+	keys := s.rnetKey.Load()
+	if keys == nil {
+		return nil, nil, nil
+	}
+	return keys.public, keys.pqPublic, keys.pq
+}
+
+// CommitteeMLDSA reads the committed keys and the latest routing addresses.
+// Reuse the parsed roster while the key block and stored committee are stable.
+func (s *Service) CommitteeMLDSA() []network.PQAuthMember {
+	block := s.kbc.CurrentBlock()
+	if block == nil {
+		return nil
+	}
+	hash := block.Hash()
+	committee := bftview.LoadMember(block.NumberU64(), hash, false)
+	if committee == nil {
+		return nil
+	}
+	if cached := s.rnetRoster.Load(); cached != nil && cached.hash == hash && cached.committee == committee {
+		return cached.members
+	}
+	members := make([]network.PQAuthMember, 0, len(committee.List))
+	for _, member := range committee.List {
+		if member == nil {
+			return nil
+		}
+		blsKey, pqKey, err := bftview.ParseMemberKey(member.Public)
+		if err != nil {
+			return nil
+		}
+		members = append(members, network.PQAuthMember{
+			PQMember: network.PQMember{Address: member.Address, PublicKey: blsKey}, MLDSAKey: pqKey,
+		})
+	}
+	if committee.RlpHash() != block.CommitteeHash() {
+		return nil
+	}
+	s.rnetRoster.Store(&rnetRoster{hash: hash, committee: committee, members: members})
+	return members
+}
+
+func (s *Service) RnetAuthDomain() [32]byte {
+	genesis := s.bc.Genesis().Hash()
+	var chainID []byte
+	if id := s.bc.Config().ChainID; id != nil {
+		chainID = id.Bytes()
+	}
+	return crypto.Keccak256Hash(genesis[:], chainID)
+}
+
+func (s *Service) VerifyBLSDigest(public, digest, signature []byte) bool {
+	if len(public) != 64 || len(digest) != 32 || len(signature) != 32 {
+		return false
+	}
+	var key, zeroKey bls.PublicKey
+	var sig, zeroSig bls.Sign
+	return key.Deserialize(public) == nil && !key.IsEqual(&zeroKey) &&
+		sig.Deserialize(signature) == nil && !sig.IsEqual(&zeroSig) &&
+		sig.VerifyHash(&key, digest)
 }
 
 // ReplicaID binds a BLS committee identity to the RNet destination used by
@@ -240,7 +419,7 @@ func (s *Service) Self() string {
 	return s.netService.serverID
 }
 
-//CheckView call by hotstuff
+// CheckView call by hotstuff
 func (s *Service) CheckView(data []byte) error {
 	view := bftview.DecodeToView(data)
 	if view == nil {
@@ -249,14 +428,18 @@ func (s *Service) CheckView(data []byte) error {
 	if !s.isRunning() {
 		return types.ErrNotRunning
 	}
-	knumber := s.kbc.CurrentBlockN()
-	txnumber := s.bc.CurrentBlockN()
+	keyBlock, txBlock := s.kbc.CurrentBlock(), s.bc.CurrentBlock()
+	knumber, txnumber := keyBlock.NumberU64(), txBlock.NumberU64()
 	log.Debug("CheckView..", "txNumber", view.TxNumber, "keyNumber", view.KeyNumber, "local key number", knumber, "tx number", txnumber)
 	err := checkViewNumbers(view.KeyNumber, view.TxNumber, knumber, txnumber)
 	if err == hotstuff.ErrFutureState && s.requestSync != nil {
 		// Do not accept a future view: ask the canonical Ethereum syncer to
 		// fetch its missing parent and leave the message queued in HotStuff.
 		s.requestSync()
+	}
+	if err == nil && s.IsPQConsensus(txnumber+1) &&
+		(view.TxHash != txBlock.Hash() || view.KeyHash != keyBlock.Hash() || view.CommitteeHash != keyBlock.CommitteeHash()) {
+		return hotstuff.ErrInvalidProposal
 	}
 	return err
 }
@@ -277,7 +460,7 @@ func checkViewNumbers(viewKey, viewTx, localKey, localTx uint64) error {
 	return nil
 }
 
-//OnPropose call by hotstuff
+// OnPropose call by hotstuff
 func (s *Service) OnPropose(state []byte, extra []byte, prepareViewState []byte) error { //verify new block
 	log.Debug("OnPropose..")
 	if !s.isRunning() {
@@ -289,6 +472,14 @@ func (s *Service) OnPropose(state []byte, extra []byte, prepareViewState []byte)
 		block = types.DecodeToBlock(state)
 	}
 	if block != nil {
+		if s.IsPQConsensus(block.NumberU64()) || s.IsPQConsensus(s.bc.CurrentBlockN()+1) {
+			view := bftview.DecodeToView(prepareViewState)
+			if view == nil || block.NumberU64() == 0 || block.NumberU64()-1 != view.TxNumber ||
+				block.ParentHash() != view.TxHash || block.KeyHash() != view.KeyHash ||
+				!bytes.Equal(state, block.CopyOrg().EncodeToBytes()) {
+				return hotstuff.ErrInvalidProposal
+			}
+		}
 		log.Info("OnPropose", "txNumber", block.NumberU64())
 		err := s.txService.verifyTxBlock(block)
 		if err != nil {
@@ -302,6 +493,9 @@ func (s *Service) OnPropose(state []byte, extra []byte, prepareViewState []byte)
 			kblock := types.DecodeToKeyBlock(block.KeyInfo())
 			if kblock == nil {
 				return fmt.Errorf("Block's extra (keyblock) is error format!")
+			}
+			if err := s.bc.ValidateEmbeddedKeyBlock(block, kblock); err != nil {
+				return err
 			}
 			prepareView := bftview.DecodeToView(prepareViewState)
 			if prepareView == nil {
@@ -324,7 +518,7 @@ func (s *Service) OnPropose(state []byte, extra []byte, prepareViewState []byte)
 	return nil
 }
 
-//Propose call by hotstuff
+// Propose call by hotstuff
 func (s *Service) Propose() (e error, kState []byte, tState []byte, extra []byte) { //buf recv by onpropose, onviewdown
 	log.Debug("Propose..", "number", s.currentView.TxNumber)
 
@@ -365,6 +559,16 @@ func (s *Service) Propose() (e error, kState []byte, tState []byte, extra []byte
 	}
 	s.muCurrentView.Unlock()
 
+	if keyBlock, err := s.keyService.tryProposalPQRegistration(leaderIndex); err != nil {
+		log.Warn("Could not propose staged PQ registrations", "err", err)
+	} else if keyBlock != nil {
+		data, err := s.txService.tryProposalNewKeyBlock(keyBlock)
+		if err != nil {
+			return err, nil, nil, nil
+		}
+		proposeOK = true
+		return nil, nil, data, nil
+	}
 	if leaderIndex > 0 {
 		keyblock, mb, bestCandi, err := s.keyService.tryProposalChangeCommittee(leaderIndex, !s.currentView.NoDone)
 		if err == nil && keyblock != nil && mb != nil {
@@ -392,14 +596,14 @@ func (s *Service) Propose() (e error, kState []byte, tState []byte, extra []byte
 	return nil, nil, data, nil
 }
 
-//OnViewDone call by hotstuff
+// OnViewDone call by hotstuff
 func (s *Service) OnViewDone(tSign *hotstuff.SignedState) error {
 	if tSign == nil {
 		log.Warn("OnViewDone nil!")
 		return nil
 	}
 	block := types.DecodeToBlock(tSign.State)
-	err := s.txService.decideNewBlock(block, tSign.Sign, tSign.Mask)
+	err := s.txService.decideNewBlock(block, tSign.Sign, tSign.Mask, tSign.PqQC)
 	if err != nil {
 		return err
 	}
@@ -407,7 +611,7 @@ func (s *Service) OnViewDone(tSign *hotstuff.SignedState) error {
 	return nil
 }
 
-//Write call by hotstuff------------------------------------------------------------------------------------------------
+// Write call by hotstuff------------------------------------------------------------------------------------------------
 func (s *Service) Write(id string, data *hotstuff.HotstuffMessage) error {
 	log.Info("Write", "to id", id, "code", hotstuff.ReadableMsgType(data.Code), "ViewId", data.ViewId)
 
@@ -430,7 +634,7 @@ func (s *Service) Write(id string, data *hotstuff.HotstuffMessage) error {
 	return s.netService.SendRawData(node.Address, &networkMsg{Hmsg: data})
 }
 
-//Broadcast call by hotstuff
+// Broadcast call by hotstuff
 func (s *Service) Broadcast(data *hotstuff.HotstuffMessage) []error {
 	log.Debug("Broadcast", "code", hotstuff.ReadableMsgType(data.Code), "ViewId", data.ViewId)
 	s.hotstuffMsgQ.PushBack(&hotstuffMsg{sid: nil, hMsg: data})
@@ -561,7 +765,7 @@ func (s *Service) retryProtocolPending(targetN uint64) error {
 	return s.protocolMng.RetryPending(targetN)
 }
 
-//-------------------------------------------------------------------------------------------------------------------------
+// -------------------------------------------------------------------------------------------------------------------------
 func (s *Service) syncCommittee(mb *bftview.Committee, keyblock *types.KeyBlock) {
 	if !keyblock.HasNewNode() {
 		return
@@ -688,7 +892,9 @@ func (s *Service) saveCommittee(curKeyBlock *types.KeyBlock) {
 	}
 
 	mb, _ = bftview.GetCommittee(newNode, curKeyBlock, false)
-	mb.StoreWithoutCallback(curKeyBlock)
+	if mb != nil {
+		mb.StoreWithoutCallback(curKeyBlock)
+	}
 }
 
 // Update committee by keyblock
@@ -827,6 +1033,8 @@ func (s *Service) enqueueNewViewMsg(curN uint64) {
 	}
 }
 
+var timeoutViewChanges = metrics.NewRegisteredCounter("consensus/hotstuff/view_changes/timeout", nil)
+
 // Set next leader by prescribed rules
 func (s *Service) setNextLeader(isDone bool) {
 	s.muCurrentView.Lock()
@@ -836,6 +1044,7 @@ func (s *Service) setNextLeader(isDone bool) {
 		s.currentView.LeaderIndex = s.keyService.getNextLeaderIndex(0)
 	} else {
 		s.currentView.LeaderIndex = s.keyService.getNextLeaderIndex(s.currentView.LeaderIndex)
+		timeoutViewChanges.Inc(1)
 	}
 	s.currentView.NoDone = !isDone
 	log.Info("setNextLeader", "isDone", isDone, "index", s.currentView.LeaderIndex)
@@ -917,7 +1126,7 @@ func (s *Service) replayPendingSynchronouslyLocked() error {
 }
 
 // call by miner.start
-func (s *Service) start(config *common.NodeConfig) error {
+func (s *Service) start(config *common.NodeConfig, pqKey *mldsa.PrivateKey) error {
 	s.muLifecycle.Lock()
 	defer s.muLifecycle.Unlock()
 
@@ -934,7 +1143,26 @@ func (s *Service) start(config *common.NodeConfig) error {
 		s.muProtocol.Unlock()
 	}()
 
-	s.protocolMng.UpdateKeyPair(bftview.StrToBlsPrivKey(config.Private))
+	var key, zero bls.SecretKey
+	if err := key.DeserializeHexStr(config.Private); err != nil {
+		return fmt.Errorf("invalid validator BLS key: %w", err)
+	}
+	if key.IsEqual(&zero) {
+		return errors.New("invalid zero validator BLS key")
+	}
+	public := key.GetPublicKey().Serialize()
+	if s.netService.server.Router.PQAuthEnabled() {
+		if err := s.checkRnetAuthKey(public, pqKey); err != nil {
+			return err
+		}
+	}
+	s.protocolMng.UpdateKeyPair(&key)
+	s.protocolMng.SetPQSigningKey(pqKey)
+	credentials := &rnetCredentials{bls: &key, public: public, pq: pqKey}
+	if pqKey != nil {
+		credentials.pqPublic = pqKey.PublicKey().Bytes()
+	}
+	s.rnetKey.Store(credentials)
 	bftview.SetServerInfo(s.netService.serverAddress, config.Public)
 	if config.Coinbase != "" {
 		bftview.SetServerCoinBase(common.HexToAddress(config.Coinbase))
@@ -971,7 +1199,25 @@ func (s *Service) start(config *common.NodeConfig) error {
 		},
 	})
 	if err != nil {
+		s.rnetKey.Store(nil)
+		s.protocolMng.SetPQSigningKey(nil)
 		return fmt.Errorf("cannot start reconfig service: %w", err)
+	}
+	return nil
+}
+
+func (s *Service) checkRnetAuthKey(public []byte, key *mldsa.PrivateKey) error {
+	members := s.CommitteeMLDSA()
+	if len(members) == 0 {
+		return errors.New("rnet PQ authentication requires the current committed committee")
+	}
+	for _, member := range members {
+		if bytes.Equal(public, member.PublicKey) {
+			if key == nil || key.PublicKey().Parameters() != mldsa.MLDSA44() || !bytes.Equal(key.PublicKey().Bytes(), member.MLDSAKey) {
+				return errors.New("rnet PQ authentication requires the validator's registered ML-DSA-44 key")
+			}
+			break
+		}
 	}
 	return nil
 }
@@ -981,7 +1227,9 @@ func (s *Service) stop() {
 	defer s.muLifecycle.Unlock()
 
 	if s.isRunning() {
+		s.rnetKey.Store(nil)
 		s.setRunState(0)
+		s.protocolMng.SetPQSigningKey(nil)
 		s.pacetMakerTimer.stop()
 		s.netService.StartStop(false)
 	}

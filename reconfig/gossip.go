@@ -162,6 +162,7 @@ func newNetService(sName, sIp string, chainConfig *params.ChainConfig, backend *
 	server := rnet.NewKcpServer(sIp)
 	s := server.Service(sName).(*netService)
 	s.server = server
+	server.Router.SetPQReachabilityMessage(network.MessageType(&checkMinerMsg{}))
 	s.serverID = sIp
 	s.serverAddress = sIp
 
@@ -239,6 +240,18 @@ func (s *netService) handleCheckMinerMsgAck(env *network.Envelope) {
 	si := env.ServerIdentity
 	address := si.Address.String()
 	log.Debug("handleCheckMinerMsgAck Recv", "from address", address, "blockN", msg.BlockN, "keyblockN", msg.KeyblockN, "ackFlag", msg.AckFlag)
+	if env.ReplyToProbe != nil {
+		switch {
+		case msg.AckFlag == 111 && !env.ProbeResponse:
+			reply := &checkMinerMsg{BlockN: s.bc.CurrentBlockN(), KeyblockN: s.kbc.CurrentBlockN()}
+			if err := env.ReplyToProbe(reply); err != nil {
+				log.Debug("Could not reply to rnet reachability probe", "address", address, "err", err)
+			}
+		case msg.AckFlag == 0 && env.ProbeResponse:
+			s.candidatepool.CheckMinerMsgAck(address, msg.BlockN, msg.KeyblockN)
+		}
+		return
+	}
 	if msg.AckFlag == 111 {
 		s.CheckMinerPort(address, s.bc.CurrentBlockN(), s.kbc.CurrentBlockN(), 0)
 	} else {
