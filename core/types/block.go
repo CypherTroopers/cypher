@@ -137,7 +137,38 @@ const (
 	// MaxSignInfoSignatureSize also bounds the HotStuff wire certificate.
 	MaxSignInfoSignatureSize  = 128 * 1024
 	maxSignInfoExceptionsSize = 1024
+
+	// MaxSTARKQCSize includes the format tag and proof length.
+	MaxSTARKQCSize = 512 * 1024
+	starkQCFormat  = "CPH-HOTSTUFF-STARK-QC-MLDSA44-v1"
+	starkQCHeader  = len(starkQCFormat) + 4
 )
+
+// IsSTARKQC identifies the new envelope on both the HotStuff wire and the
+// block header. The envelope header is longer than a historical BLS signature.
+func IsSTARKQC(qc []byte) bool {
+	return len(qc) >= starkQCHeader && bytes.HasPrefix(qc, []byte(starkQCFormat))
+}
+
+func EncodeSTARKQC(proof []byte) ([]byte, error) {
+	if len(proof) == 0 || len(proof) > MaxSTARKQCSize-starkQCHeader {
+		return nil, fmt.Errorf("invalid STARK QC proof size %d", len(proof))
+	}
+	qc := make([]byte, 0, starkQCHeader+len(proof))
+	qc = binary.BigEndian.AppendUint32(append(qc, starkQCFormat...), uint32(len(proof)))
+	return append(qc, proof...), nil
+}
+
+func DecodeSTARKQC(qc []byte) ([]byte, error) {
+	if !IsSTARKQC(qc) || len(qc) <= starkQCHeader || len(qc) > MaxSTARKQCSize {
+		return nil, fmt.Errorf("invalid STARK QC envelope of size %d", len(qc))
+	}
+	proof := qc[starkQCHeader:]
+	if binary.BigEndian.Uint32(qc[len(starkQCFormat):starkQCHeader]) != uint32(len(proof)) {
+		return nil, fmt.Errorf("STARK QC proof length mismatch")
+	}
+	return proof, nil
+}
 
 // Size returns the approximate memory used by all internal contents. It is used
 // to approximate and limit the memory consumption of various caches.
@@ -151,6 +182,10 @@ func (h *Header) Size() common.StorageSize {
 // that the unbounded fields are stuffed with junk data to add processing
 // overhead
 func (h *Header) SanityCheck() error {
+	return h.SanityCheckWithSTARKQC(false)
+}
+
+func (h *Header) SanityCheckWithSTARKQC(allowSTARKQC bool) error {
 	if h.Number != nil && !h.Number.IsUint64() {
 		return fmt.Errorf("too large block number: bitlen %d", h.Number.BitLen())
 	}
@@ -162,7 +197,20 @@ func (h *Header) SanityCheck() error {
 	if eLen := len(h.Extra); eLen > 100*1024 {
 		return fmt.Errorf("too large block extradata: size %d", eLen)
 	}
-	if size := len(h.SignInfo.Signature); size > MaxSignInfoSignatureSize {
+	return h.CheckSignInfo(allowSTARKQC)
+}
+
+// CheckSignInfo applies the size and framing rules before cryptographic checks.
+func (h *Header) CheckSignInfo(allowSTARKQC bool) error {
+	signature := h.SignInfo.Signature
+	if IsSTARKQC(signature) {
+		if !allowSTARKQC {
+			return fmt.Errorf("STARK QC is not active")
+		}
+		if _, err := DecodeSTARKQC(signature); err != nil {
+			return err
+		}
+	} else if size := len(signature); size > MaxSignInfoSignatureSize {
 		return fmt.Errorf("too large signinfo signature: size %d", size)
 	}
 	if size := len(h.SignInfo.Exceptions); size > maxSignInfoExceptionsSize {
@@ -413,6 +461,10 @@ func (b *Block) Size() common.StorageSize {
 // stuffed with junk data to add processing overhead
 func (b *Block) SanityCheck() error {
 	return b.header.SanityCheck()
+}
+
+func (b *Block) SanityCheckWithSTARKQC(allowSTARKQC bool) error {
+	return b.header.SanityCheckWithSTARKQC(allowSTARKQC)
 }
 
 type writeCounter common.StorageSize

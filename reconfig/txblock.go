@@ -228,12 +228,19 @@ func (txS *txService) decideNewBlock(block *types.Block, sig, mask, pqQC []byte)
 	}
 	if bc.Config().IsPQConsensus(block.Number()) {
 		var err error
-		if bc.Config().IsPQDefault(block.Number()) {
+		switch {
+		case types.IsSTARKQC(pqQC):
+			if len(sig) != 0 || !bc.Config().IsPQDefault(block.Number()) || !bc.Config().IsPQStarkQC(block.Number()) {
+				return hotstuff.ErrInvalidPQQC
+			}
+			_, err = types.DecodeSTARKQC(pqQC)
+			sig = pqQC
+		case bc.Config().IsPQDefault(block.Number()):
 			if len(sig) != 0 {
 				return hotstuff.ErrInvalidPQQC
 			}
 			sig, err = hotstuff.EncodePQOnlyQC(pqQC)
-		} else {
+		default:
 			sig, err = hotstuff.EncodeDualQC(sig, pqQC)
 		}
 		if err != nil {

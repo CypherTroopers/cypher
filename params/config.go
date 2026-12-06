@@ -78,15 +78,16 @@ var (
 		PetersburgBlock:        big.NewInt(182530),
 		IstanbulBlock:          big.NewInt(182530),
 		MuirGlacierBlock:       big.NewInt(182530),
-    //PQBlock:                big.NewInt(390000),
-    //PQKeyRegistrationBlock: big.NewInt(390000),
-    //PQConsensusBlock:       big.NewInt(390020),
+		PQBlock:                big.NewInt(390000),
+		PQKeyRegistrationBlock: big.NewInt(390000),
+		PQConsensusBlock:       big.NewInt(390020),
 
 		// Local rehearsal schedule for the isolated Chain ID 16166 network.
 		PQTxBlock:              big.NewInt(390154),
 		PQDefaultBlock:         big.NewInt(390161),
 		PQMigrationDelayBlocks: 5,
 		PQRetireLegacyBlock:    big.NewInt(390169),
+		PQStarkQCBlock:         big.NewInt(390366),
 
 		Ethash: new(EthashConfig)}
 
@@ -245,19 +246,19 @@ var (
 	//
 	// This configuration is intentionally not using keyed fields to force anyone
 	// adding flags to the config to also have to set these fields.
-	AllEthashProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, false, 32, 35, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil, nil, nil, 0, nil}
+	AllEthashProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, false, 32, 35, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil, nil, nil, 0, nil, nil}
 
 	// AllCliqueProtocolChanges contains every protocol change (EIPs) introduced
 	// and accepted by the Ethereum core developers into the Clique consensus.
 	//
 	// This configuration is intentionally not using keyed fields to force anyone
 	// adding flags to the config to also have to set these fields.
-	AllCliqueProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, nil, &CliqueConfig{Period: 0, Epoch: 30000}, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil, nil, nil, 0, nil}
+	AllCliqueProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, nil, &CliqueConfig{Period: 0, Epoch: 30000}, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil, nil, nil, 0, nil, nil}
 
-	TestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil, nil, nil, 0, nil}
+	TestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil, nil, nil, 0, nil, nil}
 	TestRules       = TestChainConfig.Rules(new(big.Int))
 
-	CypherTestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, true, 64, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil, nil, nil, 0, nil}
+	CypherTestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, true, 64, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil, nil, nil, 0, nil, nil}
 )
 
 // TrustedCheckpoint represents a set of post-processed trie roots (CHT and
@@ -363,6 +364,7 @@ type ChainConfig struct {
 	PQKeyRegistrationBlock *big.Int `json:"pqKeyRegistrationBlock,omitempty"` // optional validator PQ key enrollment
 	PQMigrationDelayBlocks uint64   `json:"pqMigrationDelayBlocks,omitempty"` // confirmations required before a reveal
 	PQRetireLegacyBlock    *big.Int `json:"pqRetireLegacyBlock,omitempty"`    // closes legacy authentication paths for new blocks
+	PQStarkQCBlock         *big.Int `json:"pqStarkQCBlock,omitempty"`         // accepts STARK proofs for finalized PQ QCs
 }
 type GenesisCommittee map[int]common.Cnode
 
@@ -411,7 +413,7 @@ func (c *ChainConfig) String() string {
 	default:
 		engine = "unknown"
 	}
-	return fmt.Sprintf("{ChainID: %v Homestead: %v DAO: %v DAOSupport: %v EIP150: %v EIP155: %v EIP158: %v Byzantium: %v HasPrivate: %v Constantinople: %v TransactionSizeLimit: %v MaxCodeSize: %v Petersburg: %v Istanbul: %v, Muir Glacier: %v YOLO v1: %v PQ: %v PQKeyRegistration: %v PQConsensus: %v PQTx: %v PQDefault: %v PQRetireLegacy: %v PQMigrationDelayBlocks: %d Engine: %v}",
+	return fmt.Sprintf("{ChainID: %v Homestead: %v DAO: %v DAOSupport: %v EIP150: %v EIP155: %v EIP158: %v Byzantium: %v HasPrivate: %v Constantinople: %v TransactionSizeLimit: %v MaxCodeSize: %v Petersburg: %v Istanbul: %v, Muir Glacier: %v YOLO v1: %v PQ: %v PQKeyRegistration: %v PQConsensus: %v PQTx: %v PQDefault: %v PQRetireLegacy: %v PQStarkQC: %v PQMigrationDelayBlocks: %d Engine: %v}",
 		c.ChainID,
 		c.HomesteadBlock,
 		c.DAOForkBlock,
@@ -434,6 +436,7 @@ func (c *ChainConfig) String() string {
 		c.PQTxBlock,
 		c.PQDefaultBlock,
 		c.PQRetireLegacyBlock,
+		c.PQStarkQCBlock,
 		c.PQMigrationDelayBlocks,
 		engine,
 	)
@@ -538,6 +541,10 @@ func (c *ChainConfig) IsPQDefault(num *big.Int) bool {
 // IsPQRetireLegacy reports whether the legacy authentication cutoff applies at num.
 func (c *ChainConfig) IsPQRetireLegacy(num *big.Int) bool {
 	return isForked(c.PQRetireLegacyBlock, num)
+}
+
+func (c *ChainConfig) IsPQStarkQC(num *big.Int) bool {
+	return isForked(c.PQStarkQCBlock, num)
 }
 
 // IsYoloV1 returns whether num is either equal to the YoloV1 fork block or greater.
@@ -663,14 +670,15 @@ type blockFork struct {
 	optional bool
 }
 
-func (c *ChainConfig) pqForks() [6]blockFork {
-	return [6]blockFork{
+func (c *ChainConfig) pqForks() [7]blockFork {
+	return [7]blockFork{
 		{name: "pqBlock", block: c.PQBlock, optional: true},
 		{name: "pqKeyRegistrationBlock", block: c.PQKeyRegistrationBlock, optional: true},
 		{name: "pqConsensusBlock", block: c.PQConsensusBlock, optional: true},
 		{name: "pqTxBlock", block: c.PQTxBlock, optional: true},
 		{name: "pqDefaultBlock", block: c.PQDefaultBlock, optional: true},
 		{name: "pqRetireLegacyBlock", block: c.PQRetireLegacyBlock, optional: true},
+		{name: "pqStarkQCBlock", block: c.PQStarkQCBlock, optional: true},
 	}
 }
 
@@ -723,7 +731,11 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 			return errors.New("pqRetireLegacyBlock leaves insufficient time to reveal migration commitments")
 		}
 	}
-	return checkBlockForkOrder(append(append(forks, pqForks[:]...), yolo))
+	if c.PQStarkQCBlock != nil && (c.PQDefaultBlock == nil || c.PQDefaultBlock.Cmp(c.PQStarkQCBlock) > 0) {
+		return errors.New("pqStarkQCBlock requires PQ-only finality")
+	}
+	// STARK finality is independent of the legacy authentication retirement date.
+	return checkBlockForkOrder(append(append(forks, pqForks[:len(pqForks)-1]...), yolo))
 }
 
 func checkBlockForkOrder(forks []blockFork) error {
@@ -753,7 +765,7 @@ func checkBlockForkOrder(forks []blockFork) error {
 // CheckPQForkCompatibility rejects changes to PQ rules at or below the stored
 // transaction head. A nil receiver represents a missing chain configuration.
 func (c *ChainConfig) CheckPQForkCompatibility(next *ChainConfig, head *big.Int) error {
-	var previous [6]blockFork
+	var previous [7]blockFork
 	if c != nil {
 		previous = c.pqForks()
 	}
@@ -838,6 +850,7 @@ type Rules struct {
 	IsByzantium, IsConstantinople, IsPetersburg, IsIstanbul                         bool
 	IsYoloV1                                                                        bool
 	IsPQ, IsPQKeyRegistration, IsPQConsensus, IsPQTx, IsPQDefault, IsPQRetireLegacy bool
+	IsPQStarkQC                                                                     bool
 }
 
 // Rules ensures c's ChainID is not nil.
@@ -863,5 +876,6 @@ func (c *ChainConfig) Rules(num *big.Int) Rules {
 		IsPQTx:              c.IsPQTx(num),
 		IsPQDefault:         c.IsPQDefault(num),
 		IsPQRetireLegacy:    c.IsPQRetireLegacy(num),
+		IsPQStarkQC:         c.IsPQStarkQC(num),
 	}
 }

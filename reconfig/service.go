@@ -249,6 +249,20 @@ func (s *Service) IsPQDefault(height uint64) bool {
 	return s.bc.Config().IsPQDefault(new(big.Int).SetUint64(height))
 }
 
+func (s *Service) STARKQCVerifier(height uint64) hotstuff.STARKQCVerifier {
+	if s.bc.Config().IsPQStarkQC(new(big.Int).SetUint64(height)) {
+		return s.bc.STARKQCVerifier()
+	}
+	return nil
+}
+
+func (s *Service) STARKQCProver(height uint64) hotstuff.STARKQCProver {
+	if s.bc.Config().IsPQStarkQC(new(big.Int).SetUint64(height)) {
+		return s.bc.STARKQCProver()
+	}
+	return nil
+}
+
 // PQVoteCommittee resolves keys from the canonical committee committed by
 // this view's key block, even if the current view has already advanced.
 func (s *Service) PQVoteCommittee(viewState []byte, txHeight uint64) *hotstuff.PQVoteCommittee {

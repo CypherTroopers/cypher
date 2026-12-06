@@ -43,6 +43,7 @@ import (
 	"github.com/cypherium/cypher/metrics"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/reconfig/bftview"
+	"github.com/cypherium/cypher/reconfig/hotstuff"
 	"github.com/cypherium/cypher/rlp"
 	"github.com/cypherium/cypher/trie"
 	lru "github.com/hashicorp/golang-lru"
@@ -164,6 +165,8 @@ type BlockChain struct {
 	chainConfig *params.ChainConfig // Chain & network configuration
 	cacheConfig *CacheConfig        // Cache configuration for pruning
 
+	starkQCBackend hotstuff.STARKQCBackend
+
 	db     ethdb.Database // Low level persistent database to store final content in
 	snaps  *snapshot.Tree // Snapshot tree for fast trie leaf access
 	triegc *prque.Prque   // Priority queue mapping block numbers to tries to gc
@@ -222,6 +225,14 @@ type BlockChain struct {
 // available in the database. It initialises the default Ethereum Validator and
 // Processor.
 func NewBlockChain(db ethdb.Database, cacheConfig *CacheConfig, chainConfig *params.ChainConfig, engine consensus.Engine, vmConfig vm.Config, shouldPreserve func(block *types.Block) bool, txLookupLimit *uint64, kbc *KeyBlockChain) (*BlockChain, error) {
+	var starkBackend hotstuff.STARKQCBackend
+	if chainConfig.PQStarkQCBlock != nil {
+		var err error
+		starkBackend, err = hotstuff.OpenConfiguredSTARKQCWorker()
+		if err != nil {
+			return nil, err
+		}
+	}
 	if cacheConfig == nil {
 		cacheConfig = defaultCacheConfig
 	}
@@ -235,8 +246,11 @@ func NewBlockChain(db ethdb.Database, cacheConfig *CacheConfig, chainConfig *par
 	log.Info("BlockChain New", "chain id", chainConfig.ChainID)
 
 	bc := &BlockChain{
-		chainConfig:    chainConfig,
-		cacheConfig:    cacheConfig,
+		chainConfig: chainConfig,
+		cacheConfig: cacheConfig,
+
+		starkQCBackend: starkBackend,
+
 		db:             db,
 		triegc:         prque.New(nil),
 		stateCache:     state.NewDatabaseWithCache(db, cacheConfig.TrieCleanLimit, cacheConfig.TrieCleanJournal),
@@ -2671,6 +2685,10 @@ func (bc *BlockChain) GetTransactionLookup(hash common.Hash) *rawdb.LegacyTxLook
 
 // Config retrieves the chain's fork configuration.
 func (bc *BlockChain) Config() *params.ChainConfig { return bc.chainConfig }
+
+func (bc *BlockChain) STARKQCVerifier() hotstuff.STARKQCVerifier { return bc.starkQCBackend.Verify }
+
+func (bc *BlockChain) STARKQCProver() hotstuff.STARKQCProver { return bc.starkQCBackend.Prove }
 
 // Engine retrieves the blockchain's consensus engine.
 func (bc *BlockChain) Engine() consensus.Engine { return bc.engine }

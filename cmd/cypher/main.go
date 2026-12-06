@@ -277,8 +277,16 @@ func init() {
 	bls.Init(bls.CurveFp254BNb)
 }
 
-func main() {
+var runEmbeddedSTARKQCWorker func([]string) int
 
+func dispatchEmbeddedSTARKQCWorker() {
+	if runEmbeddedSTARKQCWorker != nil && len(os.Args) > 1 && os.Args[1] == hotstuff.STARKQCWorkerCommand {
+		os.Exit(runEmbeddedSTARKQCWorker(os.Args[2:]))
+	}
+}
+
+func main() {
+	dispatchEmbeddedSTARKQCWorker()
 	if err := app.Run(os.Args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

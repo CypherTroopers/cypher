@@ -200,6 +200,10 @@ func (v *BlockValidator) VerifySignature(block *types.Block) error {
 	if v.config.IsPQConsensus(block.Number()) {
 		return v.verifyPQSignature(block)
 	}
+	if types.IsSTARKQC(block.SignInfo().Signature) {
+		invalidBlockSignature.Inc(1)
+		return types.ErrInvalidSignature
+	}
 	if _, _, err := hotstuff.DecodeDualQC(block.SignInfo().Signature); err == nil {
 		invalidBlockSignature.Inc(1)
 		return types.ErrInvalidSignature
@@ -255,11 +259,19 @@ func (v *BlockValidator) verifyPQSignature(block *types.Block) error {
 	height := block.NumberU64()
 	info := block.SignInfo()
 	pqOnly := v.config.IsPQDefault(block.Number())
+	stark := types.IsSTARKQC(info.Signature)
 	var blsSig, pqQC []byte
 	var err error
-	if pqOnly {
+	switch {
+	case stark:
+		if !pqOnly || !v.config.IsPQStarkQC(block.Number()) || v.bc.STARKQCVerifier() == nil {
+			invalidBlockSignature.Inc(1)
+			return types.ErrInvalidSignature
+		}
+		_, err = types.DecodeSTARKQC(info.Signature)
+	case pqOnly:
 		pqQC, err = hotstuff.DecodePQOnlyQC(info.Signature)
-	} else {
+	default:
 		blsSig, pqQC, err = hotstuff.DecodeDualQC(info.Signature)
 	}
 	if err != nil || height == 0 {
@@ -321,9 +333,12 @@ func (v *BlockValidator) verifyPQSignature(block *types.Block) error {
 	}
 	group := roster.ToBlsPublicKeysUncached()
 	var valid bool
-	if pqOnly {
+	switch {
+	case stark:
+		valid = hotstuff.VerifySTARKQC(info.Signature, info.Exceptions, state, group, committee, height, v.bc.STARKQCVerifier())
+	case pqOnly:
 		valid = hotstuff.VerifyPQOnlyQC(pqQC, info.Exceptions, state, group, committee, height, hotstuff.PQVoteTContext)
-	} else {
+	default:
 		valid = hotstuff.VerifyDualQC(blsSig, pqQC, info.Exceptions, state, group, committee, height, hotstuff.PQVoteTContext)
 	}
 	if !valid {

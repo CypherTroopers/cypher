@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math/bits"
 
+	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/crypto/bls"
 )
@@ -20,6 +21,7 @@ const (
 	pqQCPrefixSize    = 3 // parameter ID and uint16 signature count
 	maxDualQCSigners  = (types.MaxSignInfoSignatureSize - dualQCPrefixSize - pqQCPrefixSize) / mldsa.MLDSA44SignatureSize
 	maxPQQCSize       = pqQCPrefixSize + maxDualQCSigners*mldsa.MLDSA44SignatureSize
+	maxPendingQCBytes = maxPQQCSize * maxPendingMessages
 )
 
 var ErrInvalidPQQC = errors.New("hotstuff invalid post-quantum quorum certificate")
@@ -113,6 +115,104 @@ func VerifyDualQC(blsSig, pqQC, mask, state []byte, group []*bls.PublicKey, comm
 func VerifyPQOnlyQC(pqQC, mask, state []byte, group []*bls.PublicKey, committee *PQVoteCommittee, number uint64, context string) bool {
 	return committee != nil && validPQCertificate(pqQC, mask, len(group)) &&
 		verifyPQCertificate(pqQC, mask, state, group, committee, number, context)
+}
+
+// STARKQCStatement is reconstructed from the block proposal and the registered
+// committee. PublicKeys follows the set bits in SignerMask in committee order.
+// The proof must verify pure ML-DSA-44 signatures with PQVoteTContext.
+type STARKQCStatement struct {
+	Digest        common.Hash
+	CommitteeSize int
+	SignerMask    []byte
+	PublicKeys    [][]byte
+}
+
+// STARKQCVerifier verifies the statement with the proof system and circuit
+// pinned by the node build. Inputs are read-only and local to the call.
+type STARKQCVerifier func(statement STARKQCStatement, proof []byte) error
+
+type starkQCApplication interface {
+	STARKQCVerifier(height uint64) STARKQCVerifier
+}
+
+func (hsm *HotstuffProtocolManager) starkQCVerifier(number uint64) STARKQCVerifier {
+	app, ok := hsm.app.(starkQCApplication)
+	if !ok || !hsm.requiresPQ(number) || !hsm.pqOnly(number) {
+		return nil
+	}
+	return app.STARKQCVerifier(number)
+}
+
+// boundedPQCertificate is also used when copying or hashing queued messages.
+// Only Decide can carry the larger STARK envelope.
+func (m *HotstuffMessage) boundedPQCertificate() []byte {
+	qc := m.pqCertificate()
+	if types.IsSTARKQC(qc) {
+		if m.Code == MsgDecide {
+			if _, err := types.DecodeSTARKQC(qc); err == nil {
+				return qc
+			}
+		}
+		return nil
+	}
+	if len(qc) <= maxPQQCSize {
+		return qc
+	}
+	return nil
+}
+
+func (hsm *HotstuffProtocolManager) validDecideCertificate(m *HotstuffMessage) bool {
+	qc := m.boundedPQCertificate()
+	if len(qc) != len(m.pqCertificate()) {
+		return false
+	}
+	if types.IsSTARKQC(qc) {
+		return len(m.DataA) == 0 && len(m.DataB) == 0 && len(m.DataC) > 0 && hsm.starkQCVerifier(m.Number) != nil
+	}
+	return !hsm.requiresPQ(m.Number) || pqQCCount(qc) > 0
+}
+
+func VerifySTARKQC(qc, mask, state []byte, group []*bls.PublicKey, committee *PQVoteCommittee, number uint64, verify STARKQCVerifier) bool {
+	if verify == nil {
+		return false
+	}
+	proof, err := types.DecodeSTARKQC(qc)
+	if err != nil {
+		return false
+	}
+	statement, err := newSTARKQCStatement(mask, state, group, committee, number)
+	return err == nil && verify(statement, proof) == nil
+}
+
+func newSTARKQCStatement(mask, state []byte, group []*bls.PublicKey, committee *PQVoteCommittee, number uint64) (STARKQCStatement, error) {
+	if committee == nil || len(group) < 2 || len(group) > maxDualQCSigners || len(mask) != (len(group)+7)/8 {
+		return STARKQCStatement{}, ErrInvalidPQQC
+	}
+	keys := make([][]byte, 0, len(group))
+	used := make(map[string]struct{}, len(group))
+	for index, member := range group {
+		if mask[index/8]&(1<<uint(index%8)) == 0 {
+			continue
+		}
+		if member == nil {
+			return STARKQCStatement{}, ErrInvalidPQQC
+		}
+		key := committee.PublicKeys[string(member.Serialize())]
+		if len(key) != mldsa.MLDSA44PublicKeySize {
+			return STARKQCStatement{}, ErrInvalidPQQC
+		}
+		if _, exists := used[string(key)]; exists {
+			return STARKQCStatement{}, ErrInvalidPQQC
+		}
+		used[string(key)] = struct{}{}
+		keys = append(keys, key)
+	}
+	if len(keys) < CalcThreshold(len(group)) || !validQCSignerCount(mask, len(group), len(keys)) {
+		return STARKQCStatement{}, ErrInvalidPQQC
+	}
+	return STARKQCStatement{
+		Digest: committee.Domain.Digest(number, state), CommitteeSize: len(group), SignerMask: mask, PublicKeys: keys,
+	}, nil
 }
 
 func validPQCertificate(pqQC, mask []byte, committeeSize int) bool {

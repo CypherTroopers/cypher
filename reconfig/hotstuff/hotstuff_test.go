@@ -2,8 +2,11 @@ package hotstuff
 
 import (
 	"bytes"
+	"context"
 	"crypto/mldsa"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"math/big"
 	"os"
@@ -59,6 +62,289 @@ type testApplication struct {
 	writeResult     []error
 	broadcasts      []*HotstuffMessage
 	broadcastResult [][]error
+}
+
+type starkTestApplication struct {
+	*testApplication
+	fork   uint64
+	verify STARKQCVerifier
+	prove  STARKQCProver
+}
+
+func (a *starkTestApplication) STARKQCVerifier(height uint64) STARKQCVerifier {
+	if height < a.fork {
+		return nil
+	}
+	return a.verify
+}
+
+func (a *starkTestApplication) STARKQCProver(height uint64) STARKQCProver {
+	if height < a.fork {
+		return nil
+	}
+	return a.prove
+}
+
+func (a *starkTestApplication) CurrentState() ([]byte, string, uint64) {
+	return a.current, a.leader, a.currentN
+}
+
+func TestSTARKLeaderKeepsConsensusResponsive(t *testing.T) {
+	for _, scenario := range []string{"proof", "worker rejects", "view changes"} {
+		t.Run(scenario, func(t *testing.T) {
+			const height = 20
+			app := &starkTestApplication{testApplication: &testApplication{
+				self: "leader", currentN: height, leader: "leader", current: []byte("current view"), pqFork: 10, pqDefault: 12,
+				pqCommittee: &PQVoteCommittee{PublicKeys: make(map[string][]byte)},
+			}, fork: height}
+			var votes []*VoteInfo
+			for i := 0; i < 2; i++ {
+				_, member := newTestKey(t)
+				key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+				if err != nil {
+					t.Fatal(err)
+				}
+				app.publicKeys = append(app.publicKeys, member)
+				app.pqCommittee.PublicKeys[string(member.Serialize())] = key.PublicKey().Bytes()
+				votes = append(votes, &VoteInfo{Index: i, PubKey: member,
+					pqVote: &PqVote{TSig: bytes.Repeat([]byte{byte(i + 1)}, mldsa.MLDSA44SignatureSize)}})
+			}
+			proving := make(chan struct{})
+			release := make(chan struct{})
+			proof := []byte("test proof bytes")
+			app.verify = func(_ STARKQCStatement, got []byte) error {
+				if !bytes.Equal(got, proof) {
+					return ErrInvalidPQQC
+				}
+				return nil
+			}
+			app.prove = func(ctx context.Context, statement STARKQCStatement, signatures []byte) ([]byte, error) {
+				close(proving)
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-release:
+				}
+				if scenario == "worker rejects" || len(statement.PublicKeys) != 2 || !bytes.Equal(signatures, append(votes[0].pqVote.TSig, votes[1].pqVote.TSig...)) {
+					return nil, ErrInvalidPQQC
+				}
+				return proof, nil
+			}
+			hsm := NewHotstuffProtocolManager(app, nil, app.publicKeys[0])
+			v := hsm.createView(true, PhasePreCommit, app.leader, app.current, height)
+			v.proposedTState = []byte("proposed block")
+			v.prepareVoteInfo = votes
+			hsm.views[v.hash] = v
+			if err := hsm.finishPrepareVotes(v); err != nil {
+				t.Fatal(err)
+			}
+			job := hsm.starkWork
+			if job == nil || len(app.broadcasts) != 0 {
+				t.Fatal("leader published Decide before proving returned")
+			}
+			t.Cleanup(job.cancel)
+			select {
+			case <-proving:
+			case <-time.After(time.Second):
+				t.Fatal("prover was not called")
+			}
+			if err := hsm.handleTimerMsg(height - 1); err != nil || len(app.broadcasts) != 0 {
+				t.Fatalf("consensus did not remain responsive during proving: %v", err)
+			}
+			if scenario == "view changes" {
+				app.currentN++
+				if err := hsm.pollSTARKDecide(height); err != nil || !job.obsolete {
+					t.Fatalf("stale prover was not canceled: %v", err)
+				}
+			} else {
+				close(release)
+			}
+			select {
+			case result := <-job.done:
+				job.done <- result
+			case <-time.After(time.Second):
+				t.Fatal("prover did not complete")
+			}
+			if err := hsm.pollSTARKDecide(height - 1); err != nil || hsm.starkWork != nil {
+				t.Fatalf("could not finish proving job: %v", err)
+			}
+			if scenario == "view changes" {
+				if len(app.broadcasts) != 0 {
+					t.Fatal("stale proof was broadcast")
+				}
+				return
+			}
+			if len(app.broadcasts) != 1 || types.IsSTARKQC(app.broadcasts[0].pqCertificate()) != (scenario == "proof") {
+				t.Fatal("leader sent the wrong certificate after proving")
+			}
+		})
+	}
+}
+
+func TestArchivedSTARKQCWithWorker(t *testing.T) {
+	worker, witnessFile, proofFile := os.Getenv("CPH_STARK_QC_WORKER"), os.Getenv("CPH_STARK_QC_WITNESS"), os.Getenv("CPH_STARK_QC_PROOF")
+	if witnessFile == "" {
+		t.Skip("requires an archived Cypherium QC witness and STARK proof")
+	}
+	backend, err := OpenSTARKQCWorker(worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness, err := os.ReadFile(witnessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var archive struct {
+		Digest  string `json:"vote_digest_hex"`
+		Signers []struct {
+			Key       string `json:"mldsa44_public_key_hex"`
+			Signature string `json:"mldsa44_signature_hex"`
+		} `json:"signers"`
+	}
+	if err := json.Unmarshal(witness, &archive); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := hex.DecodeString(archive.Digest)
+	if err != nil || len(digest) != common.HashLength {
+		t.Fatalf("archived vote digest: %v", err)
+	}
+	statement := STARKQCStatement{Digest: common.BytesToHash(digest)}
+	for _, signer := range archive.Signers {
+		key, err := hex.DecodeString(signer.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statement.PublicKeys = append(statement.PublicKeys, key)
+	}
+	proof, err := os.ReadFile(proofFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.Verify(statement, proof); err != nil {
+		t.Fatalf("archived QC: %v", err)
+	}
+	wrong := statement
+	wrong.Digest[0] ^= 1
+	if err := backend.Verify(wrong, proof); err == nil {
+		t.Fatal("accepted the proof for a different signing digest")
+	}
+	if err := backend.Verify(statement, append(proof, 0)); err == nil {
+		t.Fatal("accepted a proof with trailing bytes")
+	}
+	if os.Getenv("CPH_STARK_QC_REPROVE") != "1" {
+		return
+	}
+	var signatures []byte
+	for _, signer := range archive.Signers {
+		signature, err := hex.DecodeString(signer.Signature)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signatures = append(signatures, signature...)
+	}
+	// Let the isolated measurement finish even if proving misses the view budget.
+	const limit = 5 * time.Minute
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	start := time.Now()
+	fresh, err := backend.Prove(ctx, statement, signatures)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("prove %d signatures after %s: %v", len(archive.Signers), elapsed, err)
+	}
+	if err := backend.Verify(statement, fresh); err != nil {
+		t.Fatalf("independent verification of fresh proof: %v", err)
+	}
+	qc, err := types.EncodeSTARKQC(fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const viewBudget = 180 * time.Second
+	t.Logf("fresh proof verified: %d signers, %d proof bytes, %d QC bytes, %.3f seconds, within 180 seconds: %t",
+		len(archive.Signers), len(fresh), len(qc), elapsed.Seconds(), elapsed <= viewBudget)
+}
+
+func TestSTARKDecideKeepsLargeQCAndChecksProof(t *testing.T) {
+	const height = 20
+	app := &starkTestApplication{
+		testApplication: &testApplication{self: "replica", currentN: height, pqFork: 10, pqDefault: 12}, fork: height,
+	}
+	committee := &PQVoteCommittee{PublicKeys: make(map[string][]byte)}
+	for index := 0; index < 3; index++ {
+		_, member := newTestKey(t)
+		key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+		if err != nil {
+			t.Fatal(err)
+		}
+		app.publicKeys = append(app.publicKeys, member)
+		committee.PublicKeys[string(member.Serialize())] = key.PublicKey().Bytes()
+	}
+	app.pqCommittee = committee
+	state := []byte("proposed block")
+	proof := bytes.Repeat([]byte{0x42}, 267519)
+	envelope, err := types.EncodeSTARKQC(proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mask := []byte{5}
+	checks := 0
+	app.verify = func(statement STARKQCStatement, received []byte) error {
+		checks++
+		if statement.Digest != committee.Domain.Digest(height, state) || statement.CommitteeSize != 3 ||
+			!bytes.Equal(statement.SignerMask, mask) || len(statement.PublicKeys) != 2 ||
+			!bytes.Equal(statement.PublicKeys[0], committee.PublicKeys[string(app.publicKeys[0].Serialize())]) ||
+			!bytes.Equal(statement.PublicKeys[1], committee.PublicKeys[string(app.publicKeys[2].Serialize())]) ||
+			!bytes.Equal(received, proof) {
+			return errors.New("test proof did not match the finalized statement")
+		}
+		return nil
+	}
+	hsm := NewHotstuffProtocolManager(app, nil, nil)
+	v := hsm.createView(false, PhaseDecide, "leader", []byte("prepare view"), height)
+	v.proposedTState = state
+	msg := &HotstuffMessage{Code: MsgDecide, Number: height, ViewId: v.hash, Id: "leader",
+		PubKey: app.publicKeys[0].Serialize(), DataC: mask, PqQC: &envelope}
+	before := *msg
+	before.Number--
+	if err := hsm.HandleMessage(&before); !errors.Is(err, ErrInvalidPQQC) || checks != 0 {
+		t.Fatalf("early certificate: %v, proof checks %d", err, checks)
+	}
+	wrongRole := *msg
+	wrongRole.Code = MsgPrepare
+	if err := hsm.HandleMessage(&wrongRole); !errors.Is(err, ErrInvalidPQQC) {
+		t.Fatalf("STARK proof in Prepare: %v", err)
+	}
+	oversized := make([]byte, types.MaxSTARKQCSize+1)
+	copy(oversized, envelope)
+	bad := *msg
+	bad.PqQC = &oversized
+	if err := hsm.HandleMessage(&bad); !errors.Is(err, ErrInvalidPQQC) {
+		t.Fatalf("oversized STARK proof: %v", err)
+	}
+	if err := hsm.HandleMessage(msg); !errors.Is(err, ErrMissingView) || len(hsm.unhandledMsg) != 1 || hsm.pendingQCBytes != len(envelope) {
+		t.Fatalf("Decide before Prepare: %v, queued messages %d, bytes %d", err, len(hsm.unhandledMsg), hsm.pendingQCBytes)
+	}
+	for _, queued := range hsm.unhandledMsg {
+		if !bytes.Equal(queued.pqCertificate(), envelope) {
+			t.Fatal("queued STARK QC was truncated")
+		}
+	}
+	hsm.views[v.hash] = v
+	badMask := *msg
+	badMask.DataC = []byte{1}
+	if err := hsm.HandleMessage(&badMask); !errors.Is(err, ErrInvalidPQQC) || checks != 0 {
+		t.Fatalf("subquorum STARK proof: %v, proof checks %d", err, checks)
+	}
+	altered := bytes.Clone(envelope)
+	altered[len(altered)-1] ^= 1
+	bad.PqQC = &altered
+	if err := hsm.HandleMessage(&bad); !errors.Is(err, ErrInvalidPQQC) || app.onViewDoneCalls != 0 {
+		t.Fatalf("invalid STARK proof: %v, finalizations %d", err, app.onViewDoneCalls)
+	}
+	if err := hsm.RetryPending(height); err != nil || checks != 2 || app.onViewDoneCalls != 1 || hsm.pendingQCBytes != 0 ||
+		app.finalized == nil || !bytes.Equal(app.finalized.PqQC, envelope) {
+		t.Fatalf("valid queued STARK QC: retry %v, proof checks %d, finalizations %d, queued bytes %d", err, checks, app.onViewDoneCalls, hsm.pendingQCBytes)
+	}
 }
 
 func (a *testApplication) Self() string { return a.self }

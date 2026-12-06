@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"crypto/mldsa"
 	"encoding/binary"
 	"encoding/hex"
@@ -182,6 +183,42 @@ func TestPQBlockCertificateUsesParentCommittee(t *testing.T) {
 	changed.KeyInfo = []byte{1}
 	if err := validator.VerifySignature(types.NewBlockWithHeader(changed)); !errors.Is(err, types.ErrInvalidSignature) {
 		t.Fatalf("ML-DSA certificate failed to bind the embedded key block: %v", err)
+	}
+
+	// This stub checks the statement passed to the proof backend at import.
+	proof := bytes.Repeat([]byte{0x41}, 267519)
+	forkQC, err := types.EncodeSTARKQC(proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstPQ.SetSignature(forkQC, mask)
+	if err := validator.VerifySignature(firstPQ); !errors.Is(err, types.ErrInvalidSignature) {
+		t.Fatalf("accepted STARK QC before activation: %v", err)
+	}
+	config.PQStarkQCBlock = firstPQ.Number()
+	if err := validator.VerifySignature(firstPQ); !errors.Is(err, types.ErrInvalidSignature) {
+		t.Fatalf("accepted STARK QC without verifier: %v", err)
+	}
+	domain := hotstuff.NewPQVoteDomain(genesis.Hash(), config.ChainID, registered.Hash())
+	digest := domain.Digest(firstPQ.NumberU64(), firstPQ.CopyOrg().EncodeToBytes())
+	chain.starkQCBackend.Verify = func(statement hotstuff.STARKQCStatement, received []byte) error {
+		if statement.Digest != digest || statement.CommitteeSize != len(pqKeys) || !bytes.Equal(statement.SignerMask, mask) ||
+			len(statement.PublicKeys) != len(pqKeys) || !bytes.Equal(statement.PublicKeys[0], pqKeys[0].PublicKey().Bytes()) ||
+			!bytes.Equal(statement.PublicKeys[1], pqKeys[1].PublicKey().Bytes()) || !bytes.Equal(received, proof) {
+			return errors.New("test proof statement mismatch")
+		}
+		return nil
+	}
+	if err := validator.VerifySignature(firstPQ); err != nil {
+		t.Fatalf("STARK QC at activation: %v", err)
+	}
+	changed.SignInfo.Signature = forkQC
+	if err := validator.VerifySignature(types.NewBlockWithHeader(changed)); !errors.Is(err, types.ErrInvalidSignature) {
+		t.Fatalf("STARK QC failed to bind the embedded key block: %v", err)
+	}
+	firstPQ.SetSignature(pqOnly, mask)
+	if err := validator.VerifySignature(firstPQ); err != nil {
+		t.Fatalf("native ML-DSA QC during the STARK rollout: %v", err)
 	}
 }
 

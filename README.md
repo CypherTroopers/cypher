@@ -21,6 +21,19 @@ If `GO111MODULE=off` was previously saved globally, remove that override once:
 go env -u GO111MODULE
 ```
 
+On Linux, `make cypher` requires the Rust 1.99.0 toolchain and Cargo on the
+build host. It builds the STARK worker with its locked dependencies and links
+it into `build/bin/cypher`. The first build needs the Cargo crate cache or
+access to crates.io. The leanVM source at revision
+`06e5c9cd6981103786f9d0a17324241b559a50d3` and the existing ML-DSA guest ELF
+are checked against `build/stark-qc/SHA256SUMS` before the build. The worker
+starts from the running `cypher` executable in a separate process, so the
+same deployment carries the prover and verifier. Distribute `build/bin/cypher`
+as the single executable. A Rust or Go change is built with the same command.
+By default the worker targets the build host's CPU features, as in the
+standalone build. For deployment across different CPUs, set `RUSTFLAGS` to a
+common supported target and measure proof generation on that target.
+
 Bls crypto gmplib 
 --
  ``` 
@@ -211,14 +224,16 @@ More APIs
 | --- | --- |
 | P0 — Wallet verification and transport | A 21-node local rehearsal activated the ML-DSA-44 precompile and verified the fork boundary. The reference wallet passed integration tests. Committee transport uses ML-KEM-768 with X25519, and hybrid RLPx combines ML-KEM-768 with secp256k1 ECDHE. |
 | P1 — Validator dual signing | All 21 validators registered their ML-DSA-44 keys in the local rehearsal. Every node verified the same BLS and ML-DSA-44 quorum certificates at and after the activation boundary. |
-| P2 — Native PQ transactions and balance migration | Native ML-DSA-44 transactions and the ECDSA commitment and reveal migration passed separate network rehearsals. STARK aggregation is still under evaluation. |
+| P2 — Native PQ transactions, balance migration, and STARK QCs | Native ML-DSA-44 transactions and the ECDSA commitment and reveal migration passed network rehearsals. The existing test chain finalized STARK-backed blocks from Tx 390366 through 390368. At 390368 all 21 nodes returned the same successful receipt for an ML-DSA-44 transfer within 74.34 seconds of submission. |
 | P3 — PQ signatures by default | A separate 21-node rehearsal verified ML-DSA-only HotStuff consensus, the ordinary ECDSA spending freeze, and historical synchronization. |
 | P4 — Retire legacy authentication for new activity | A separate 21-node rehearsal verified PQ node identities, peer authentication, and the legacy cutoff. Historical verification continues under each block's original rules. |
 
 The existing isolated 21-node chain exercised P0 and P1 at Tx 390000 and
-390020, then P2, P3 and P4 at Tx 390154, 390161 and 390169. The test
-configuration uses a five-block commitment maturity period. Production heights
-and migration windows require a release decision. FN-DSA is still pending.
+390020, then P2, P3 and P4 at Tx 390154, 390161 and 390169. STARK QCs were
+enabled at Tx 390366. Leaders can publish a native ML-DSA QC if the prover
+fails within the active view. The test configuration uses a five-block
+commitment maturity period. Production heights and migration windows require
+a release decision. FN-DSA is still pending.
 
 ## Post-quantum wallet reference
 

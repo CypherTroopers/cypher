@@ -26,6 +26,7 @@ import (
 	"github.com/cypherium/cypher/core/forkid"
 	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/event"
+	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/rlp"
 )
 
@@ -204,8 +205,8 @@ type newBlockData struct {
 }
 
 // sanityCheck verifies that the values are reasonable, as a DoS protection
-func (request *newBlockData) sanityCheck() error {
-	if err := request.Block.SanityCheck(); err != nil {
+func (request *newBlockData) sanityCheck(config *params.ChainConfig) error {
+	if err := request.Block.SanityCheckWithSTARKQC(config.IsPQStarkQC(request.Block.Number())); err != nil {
 		return err
 	}
 	//TD at mainnet block #7753254 is 76 bits. If it becomes 100 million times

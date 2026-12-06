@@ -397,7 +397,7 @@ type HotstuffMessage struct {
 	// PqVote is protobuf field 14. A nil vote is omitted from the wire.
 	PqVote *PqVote
 	// PqQC is protobuf field 15. Prepare carries the NewView QC, and
-	// Decide carries the transaction-state QC.
+	// Decide carries the transaction-state QC, including the STARK envelope.
 	PqQC *[]byte
 }
 
@@ -471,6 +471,8 @@ type HotstuffProtocolManager struct {
 	app              HotStuffApplication
 	unhandledMsg     map[common.Hash]*HotstuffMessage // messages which is not handled(which phase is ahead of local's)
 	pendingBySender  map[common.Hash]int
+	pendingQCBytes   int
+	starkWork        *starkDecideJob
 	finalizedViews   map[common.Hash]*finalizedRecoveryView
 	lastPendingPrune time.Time
 	lastPendingRetry time.Time
@@ -508,6 +510,9 @@ func (hsm *HotstuffProtocolManager) SetPQSigningKey(key *mldsa.PrivateKey) {
 	defer hsm.mu.Unlock()
 
 	hsm.pqSigningKey = key
+	if key == nil {
+		hsm.cancelSTARKDecide()
+	}
 }
 
 func (v *View) lookupReplica(pubKey *bls.PublicKey) int {
@@ -707,6 +712,9 @@ func (hsm *HotstuffProtocolManager) DumpView(v *View, asLeader bool) {
 }
 
 func (hsm *HotstuffProtocolManager) lockView(v *View) {
+	if job := hsm.starkWork; job != nil && job.view.hash != v.hash {
+		hsm.cancelSTARKDecide()
+	}
 	for k, view := range hsm.views {
 		if bytes.Equal(v.hash[:], view.hash[:]) {
 			continue
@@ -778,6 +786,9 @@ func (hsm *HotstuffProtocolManager) NewView() error {
 	v, extra := hsm.newView()
 	if v == nil {
 		return ErrNewViewFail
+	}
+	if job := hsm.starkWork; job != nil && job.view.hash != v.hash {
+		hsm.cancelSTARKDecide()
 	}
 
 	if _, exist := hsm.views[v.hash]; !exist {
@@ -1504,6 +1515,10 @@ func (hsm *HotstuffProtocolManager) pqOnly(number uint64) bool {
 
 func (hsm *HotstuffProtocolManager) verifyViewQC(v *View, blsSig, pqQC, mask, state []byte, context string) bool {
 	committee := hsm.pqCommitteeForView(v)
+	if types.IsSTARKQC(pqQC) {
+		return context == PQVoteTContext && len(blsSig) == 0 &&
+			VerifySTARKQC(pqQC, mask, state, v.groupPublicKey, committee, v.number, hsm.starkQCVerifier(v.number))
+	}
 	if hsm.pqOnly(v.number) {
 		return len(blsSig) == 0 && VerifyPQOnlyQC(pqQC, mask, state, v.groupPublicKey, committee, v.number, context)
 	}
@@ -1792,6 +1807,9 @@ func (hsm *HotstuffProtocolManager) handlePrepareVoteMsg(m *HotstuffMessage) err
 		return nil
 	}
 
+	if job := hsm.starkWork; job != nil && job.view == v {
+		return nil // the signer set is frozen while its proof is generated
+	}
 	if v.phaseAsLeader != PhasePreCommit {
 		log.Trace("handlePrepareVoteMsg view phase not match", "viewID", hex.EncodeToString(v.hash[:]), "phase", readablePhase(v.phaseAsLeader), "shouldBe", readablePhase(PhasePreCommit))
 
@@ -1869,6 +1887,9 @@ func (hsm *HotstuffProtocolManager) validatePrepareVote(v *View, m *HotstuffMess
 }
 
 func (hsm *HotstuffProtocolManager) finishPrepareVotes(v *View) error {
+	if job := hsm.starkWork; job != nil && job.view == v {
+		return nil
+	}
 	if err := hsm.aggregateQC(v, "prepare", v.prepareVoteInfo); err != nil {
 		return err
 	}
@@ -1881,6 +1902,9 @@ func (hsm *HotstuffProtocolManager) finishPrepareVotes(v *View) error {
 		msg.PqQC = &pqQC
 	}
 	v.waitingMoreVoteInfo = false
+	if hsm.startSTARKDecide(v, msg) {
+		return nil
+	}
 	v.leaderMsg[MsgDecide] = msg
 	return hsm.broadcastDecide(v, msg)
 }
@@ -1903,7 +1927,7 @@ func (hsm *HotstuffProtocolManager) broadcastDecide(v *View, msg *HotstuffMessag
 
 // for replica
 func (hsm *HotstuffProtocolManager) handleDecideMsg(m *HotstuffMessage) error {
-	if hsm.requiresPQ(m.Number) && pqQCCount(m.pqCertificate()) == 0 {
+	if !hsm.validDecideCertificate(m) {
 		return ErrInvalidPQQC
 	}
 	v, exist := hsm.views[m.ViewId]
@@ -1954,6 +1978,9 @@ func (hsm *HotstuffProtocolManager) handleDecideMsg(m *HotstuffMessage) error {
 }
 
 func (hsm *HotstuffProtocolManager) handleMessage(m *HotstuffMessage) error {
+	if m.Code != MsgDecide && len(m.boundedPQCertificate()) != len(m.pqCertificate()) {
+		return ErrInvalidPQQC
+	}
 	switch {
 	case m.Code == MsgTimer:
 		return hsm.handleTimerMsg(m.Number)
@@ -2004,7 +2031,7 @@ func cloneHotstuffMessage(m *HotstuffMessage) *HotstuffMessage {
 	clone.LeaderSig = common.CopyBytes(m.LeaderSig)
 	clone.PqVote = m.PqVote.clone()
 	clone.PqQC = nil
-	if pqQC := m.pqCertificate(); len(pqQC) != 0 && len(pqQC) <= maxPQQCSize {
+	if pqQC := m.boundedPQCertificate(); len(pqQC) != 0 {
 		certificate := common.CopyBytes(pqQC)
 		clone.PqQC = &certificate
 	}
@@ -2035,7 +2062,7 @@ func pendingMessageKey(m *HotstuffMessage) (common.Hash, error) {
 		DataA: m.DataA, DataB: m.DataB, DataC: m.DataC,
 		DataD: m.DataD, DataE: m.DataE, DataF: m.DataF, LeaderSig: m.LeaderSig, PqVoteHash: m.PqVote.hash(),
 	}
-	if pqQC := m.pqCertificate(); len(pqQC) != 0 && len(pqQC) <= maxPQQCSize {
+	if pqQC := m.boundedPQCertificate(); len(pqQC) != 0 {
 		identity.PqQCHash = crypto.Keccak256Hash(pqQC)
 	}
 	bs, err := rlp.EncodeToBytes(&identity)
@@ -2105,7 +2132,7 @@ func (hsm *HotstuffProtocolManager) validPendingMessage(m *HotstuffMessage) bool
 	if m.Code == MsgTryPropose {
 		return true
 	}
-	if m.Code > MsgDecide || m.Id == "" || m.ViewId == (common.Hash{}) || len(m.pqCertificate()) > maxPQQCSize {
+	if m.Code > MsgDecide || m.Id == "" || m.ViewId == (common.Hash{}) || len(m.boundedPQCertificate()) != len(m.pqCertificate()) {
 		return false
 	}
 	if m.Code == MsgNewView {
@@ -2113,7 +2140,7 @@ func (hsm *HotstuffProtocolManager) validPendingMessage(m *HotstuffMessage) bool
 			return validateFinalizedNewView(m.ViewId, cached, m) == nil
 		}
 	}
-	if hsm.requiresPQ(m.Number) && (m.Code == MsgPrepare || m.Code == MsgDecide) && pqQCCount(m.pqCertificate()) == 0 {
+	if m.Code == MsgPrepare && hsm.requiresPQ(m.Number) && pqQCCount(m.pqCertificate()) == 0 {
 		return false
 	}
 	pqOnly := hsm.pqOnly(m.Number)
@@ -2135,6 +2162,9 @@ func (hsm *HotstuffProtocolManager) validPendingMessage(m *HotstuffMessage) bool
 			return false
 		}
 	case MsgDecide:
+		if !hsm.validDecideCertificate(m) {
+			return false
+		}
 		if pqOnly && (len(m.DataA) != 0 || len(m.DataB) != 0 || len(m.DataC) == 0) {
 			return false
 		}
@@ -2169,8 +2199,17 @@ func (hsm *HotstuffProtocolManager) validPendingMessage(m *HotstuffMessage) bool
 			return err == nil && vote.pqVote != nil
 		case MsgDecide:
 			view := hsm.views[m.ViewId]
-			return view == nil || !view.hasTState() ||
-				(view.number == m.Number && hsm.verifyViewQC(view, m.DataB, m.pqCertificate(), m.DataC, view.proposedTState, PQVoteTContext))
+			if view == nil || !view.hasTState() {
+				return true
+			}
+			if view.number != m.Number {
+				return false
+			}
+			if types.IsSTARKQC(m.pqCertificate()) && view.phaseAsReplica >= PhaseDecide {
+				// handleDecideMsg verifies the proof when the view is ready.
+				return true
+			}
+			return hsm.verifyViewQC(view, m.DataB, m.pqCertificate(), m.DataC, view.proposedTState, PQVoteTContext)
 		}
 	}
 
@@ -2233,6 +2272,7 @@ func (hsm *HotstuffProtocolManager) removePending(key common.Hash) {
 		return
 	}
 	delete(hsm.unhandledMsg, key)
+	hsm.pendingQCBytes -= len(msg.pqCertificate())
 	if hsm.pendingBySender == nil {
 		return
 	}
@@ -2290,11 +2330,17 @@ func (hsm *HotstuffProtocolManager) addToUnhandled(m *HotstuffMessage) {
 		log.Debug("Discard invalid pending hotstuff message", "viewId", pending.ViewId, "code", pending.Code, "number", pending.Number)
 		return
 	}
+	qcBytes := len(pending.pqCertificate())
+	if hsm.pendingQCBytes+qcBytes > maxPendingQCBytes {
+		log.Debug("pending hotstuff QC byte limit reached", "limit", maxPendingQCBytes)
+		return
+	}
 	if hsm.pendingBySender == nil {
 		hsm.pendingBySender = make(map[common.Hash]int)
 	}
 	wasEmpty := len(hsm.unhandledMsg) == 0
 	hsm.unhandledMsg[k] = pending
+	hsm.pendingQCBytes += qcBytes
 	hsm.pendingBySender[sender]++
 	if wasEmpty {
 		hsm.lastPendingRetry = pending.ReceivedAt
@@ -2394,6 +2440,9 @@ func (hsm *HotstuffProtocolManager) retryPending(currentN uint64) error {
 }
 
 func (hsm *HotstuffProtocolManager) handleTimerMsg(curN uint64) error {
+	if err := hsm.pollSTARKDecide(curN); err != nil {
+		log.Debug("Could not broadcast proven Decide", "error", err)
+	}
 	for _, v := range hsm.views {
 		if v.number <= curN {
 			continue

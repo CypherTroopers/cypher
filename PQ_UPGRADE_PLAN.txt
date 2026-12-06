@@ -224,10 +224,11 @@ P2  Native post-quantum transactions and balance migration
                    account once per account. The freeze requires PQ
                    consensus and an earlier commitment window. Production
                    freeze height and maturity are open. See README.md.
-  STARK  Prototype verified  An offline recursive STARK proved all 20
-                   ML-DSA signatures from Tx 390020. The proof exceeded
-                   the signature field and finality budgets. See the
-                   measurements below. Consensus still uses signature lists.
+  STARK  Rehearsal worker connected  The archive from Tx 390020 verifies
+                   through the worker used by HotStuff and block import.
+                   The isolated Chain ID 16166 network still uses native
+                   certificates while pqStarkQCBlock is unset. See the
+                   proving measurements and activation prerequisites below.
 
 P3  Default to post-quantum signatures
 
@@ -304,6 +305,9 @@ When the team supplies an activation height
   without counting a signer twice. The verifier checks the circuit identity
   and public inputs and rejects missing or altered proofs, proofs from a
   different view or chain, and proofs below the threshold.
+  The signer mask also feeds committee replacement. Prove the existing set
+  of collected signatures so that choosing how to build a proof does not
+  change which validators the chain records as having participated.
 
   The real block's ML-DSA certificate is 48403 bytes and the signature field
   limit is 131072 bytes. In 150 native verifications on this server, the
@@ -316,10 +320,61 @@ When the team supplies an activation height
   rejected corrupted contents and changed or reordered public inputs. The
   proof exceeds the current header limit, and generation exceeds the current
   180-second pacemaker timeout. Consensus verification and activation remain
-  open. Measurements and the proof are in
+  open. Header sync sizes responses by their encoded bytes and continues short
+  responses by following verified parent hashes. The STARK envelope carries an
+  explicit format and proof length. It allows up to 512 KiB at and after
+  pqStarkQCBlock for Decide and finalized transaction blocks. The native QC
+  remains accepted during this rollout, and Prepare retains the native NewView
+  QC. HotStuff and block import submit the canonical statement to the same
+  proof verifier. Tests cover activation, the size limit, queued Decide, block
+  import, proof generation off the consensus lock, and stale-view cancellation.
+  A scheduled fork loads the rehearsal worker from CPH_STARK_QC_WORKER, and
+  verifies its profile at startup. The leader uses the existing native QC if
+  the worker fails in the same live view. Proof generation is capped at five
+  seconds before the current 180-second view budget. At this stage,
+  pqStarkQCBlock was unset on the 21 nodes. Measurements and the proof are in
   /tmp/cypher-stark-lab.OqObdC/cypher-qc-390020-leaf1/.
-  Gzip reduced the proof to 238286 bytes, which still exceeds the limit.
+  Gzip reduced the proof to 238286 bytes, above the 128 KiB native QC limit.
   The pinned leanVM revision was 06e5c9cd6981103786f9d0a17324241b559a50d3.
+  The local worker build uses build/stark-qc-worker.rs and the same pinned
+  ML-DSA guest ELF. Its offline Cargo manifest, lock file, and measured run
+  are in /tmp/cypher-stark-lab.OqObdC/cypher-worker-build/.
+  The CPU-optimized worker re-proved all 20 signatures through the Go adapter
+  in 288.364 seconds. A separate worker process accepted the fresh 267519-byte
+  proof. The full QC envelope was 267555 bytes and fit the 512 KiB limit.
+  The run exceeded the existing 180-second view budget. The activation height
+  remained unset and the 21 running nodes used native certificates.
+  The worker can now reuse an identical padding-only subtree within the same
+  recursion level. All actual signers still receive leaf proofs, and the
+  verifier reconstructs the same ordered leaf outputs. For the archived 20
+  signers this removes seven of 31 recursive proving calls. The old stage logs
+  put those seven calls at 4.528 seconds in the original run. The per-signer
+  guest trace is the largest remaining cost. The protocol
+  continues to bind the complete signer set and vote domain.
+  The tuned worker re-proved all 20 signatures in 177.504 seconds with six
+  threads. Leaf proofs took 158.080 seconds and aggregation took 19.226 seconds.
+  The result was byte-for-byte identical to the archived proof. The previous
+  verifier accepted it and rejected a changed digest, reordered keys, and a
+  corrupted proof. The measured wall time includes different host load from
+  the 288.364-second run. It still exceeded the worker's maximum 175-second
+  budget. The measurements are recorded in cypher-worker-build/tuning-report.json
+  under the same scratch laboratory directory.
+  An isolated compiler trial assembled the same C verification sources as RV64IM
+  object files with Clang 18.1.3 at -O3, using the existing Rust/SDK source and
+  the same finality context. Its 20 single-signature public outputs matched the
+  existing guest. Both guests rejected altered keys, vote digests, challenges,
+  and hint counts. Committed words per signer fell from 137853288 to 51534184.
+  The trial has its own guest hash and worker profile. Its evidence is under
+  cypher-worker-build/guest-optimization/ in the scratch laboratory.
+  The object-code guest trial produced a proof for all 20 archived signers in
+  81.040 seconds on the same host, with six threads and the same proof-system
+  rate. The envelope was 267235 bytes. A separate verifier accepted it and
+  rejected a changed digest, reordered keys, and a corrupted proof. Proving
+  also rejected an altered signature. The guest ELF hash is
+  c64758376022091093ac5f23ab768f6bbcfcf535d09490c3dac46111686d4847.
+  See guest-optimization/object-worker-report.json. The same optimized guest
+  profile was later selected for the 21-node live rehearsal on the existing
+  /root/cypher chain at Tx 390366.
   https://dev.risczero.com/api/3.0/recursion
 
   FN-DSA is in scope. NIST lists FIPS 206 as in development. Use the final
@@ -804,3 +859,39 @@ Change log
               through Tx 390170 and could still read historical Tx 389344.
               Verified 208 PQ links within the loopback-only namespace.
               See /tmp/cypher-live-pq-390153.KNieWn/verified-live.json.
+  2026-12-06  Enabled optional STARK QCs at Tx 390366 in params/config.go
+              after the same 21 nodes stopped at Tx 390365. Built the node
+              with make cypher in /root/cypher and restarted the existing
+              PM2 jobs start0.sh through start20.sh with the optimized
+              STARK worker. Reused the 21 existing chain databases and
+              verified all peers were on loopback.
+              Tx 390365 native QC 48406 bytes, 20 signers, block hash
+              0x01ff2c1b6ff17d4412ec1d1cb27c3ff69a90dca6e4e7c1e407dc4b01b89ab030
+              Tx 390366 STARK QC 266051 bytes, 20 signers, block hash
+              0x6e9515fd7013e9d236fa60dacb1ec955c17c2bf606d7eca9a5b379fa7115c727
+              Tx 390367 STARK QC 267843 bytes, 20 signers, block hash
+              0xef3de8567d1c45a9fa8593894e999fdf31ddd96ea8bcc47989cf6ecb933694b4
+              All 21 nodes returned identical block hashes and QCs and
+              could read historical Tx 389344. The two leaders logged
+              79.242 and 68.586 seconds for proving and local verification.
+              A one-wei native ML-DSA-44 (0x50) self-transfer from the
+              existing PQ test wallet finalized in Tx 390368.
+              Transaction 0xa111d7339066eb42af71bc3014d4445cf45e9fe55f63cf985453e42c8a7a6219
+              Block hash  0xcd96a7b86f29f98d3b7ce01f5c625eb9aaafa477442bc741b7d898f7e31c441a
+              RPC accepted it in 1.713 ms. The first successful receipt
+              appeared at 73.826 seconds, and all 21 returned it by 74.336
+              seconds. The fee was 298776 gas at 1 Gwei (0.000298776 CPH).
+              The 20-signer STARK QC occupied 266563 bytes. Proving and
+              local verification took 70.925 seconds.
+  2026-12-06  Linked the Rust STARK QC worker into build/bin/cypher through
+              make cypher on Linux/amd64. The CLI starts the running binary
+              as a child process for proof jobs, preserving cancellation
+              and the existing profile, circuit, and proof format. Cargo
+              locks the dependencies. The build hashes the Rust archive as
+              an input to Go's cgo cache so worker changes trigger relinking.
+              The embedded verifier accepted the archived 20-signer proof.
+              It reproduced the same 267199-byte proof in 71.447 seconds
+              with native CPU features. The previous standalone verifier
+              accepted the new proof. A generic CPU build exceeded the
+              175-second proving budget. The 21 PM2 nodes stayed stopped
+              during this build and proof verification.

@@ -106,6 +106,7 @@ func TestPQForkOrder(t *testing.T) {
 			config.KeyBlockValidationBlock = tt.keyBlock
 			config.PQKeyRegistrationBlock = tt.registry
 			config.PQRetireLegacyBlock = nil
+			config.PQStarkQCBlock = nil
 			if err := config.CheckConfigForkOrder(); (err != nil) != tt.wantInvalid {
 				t.Fatalf("CheckConfigForkOrder() = %v, want invalid=%t", err, tt.wantInvalid)
 			}
@@ -136,6 +137,7 @@ func TestPQRulesAndJSON(t *testing.T) {
 	config.PQDefaultBlock = big.NewInt(480000)
 	config.PQMigrationDelayBlocks = 1000
 	config.PQRetireLegacyBlock = big.NewInt(490000)
+	config.PQStarkQCBlock = big.NewInt(500000)
 	encoded, err := json.Marshal(config)
 	if err != nil {
 		t.Fatal(err)
@@ -160,9 +162,10 @@ func TestPQRulesAndJSON(t *testing.T) {
 		big.NewInt(469999), big.NewInt(470000), big.NewInt(470001),
 		big.NewInt(479999), big.NewInt(480000), big.NewInt(480001),
 		big.NewInt(489999), big.NewInt(490000), big.NewInt(490001),
+		big.NewInt(499999), big.NewInt(500000), big.NewInt(500001),
 	} {
 		rules := restored.Rules(height)
-		active := [6]bool{rules.IsPQ, rules.IsPQKeyRegistration, rules.IsPQConsensus, rules.IsPQTx, rules.IsPQDefault, rules.IsPQRetireLegacy}
+		active := [...]bool{rules.IsPQ, rules.IsPQKeyRegistration, rules.IsPQConsensus, rules.IsPQTx, rules.IsPQDefault, rules.IsPQRetireLegacy, rules.IsPQStarkQC}
 		for i, fork := range config.pqForks() {
 			want := height != nil && height.Cmp(fork.block) >= 0
 			if active[i] != want {
@@ -180,6 +183,7 @@ func TestPQKeyRegistrationForkSchedule(t *testing.T) {
 	previous.PQDefaultBlock = nil
 	previous.PQMigrationDelayBlocks = 0
 	previous.PQRetireLegacyBlock = nil
+	previous.PQStarkQCBlock = nil
 	config := previous
 	config.PQKeyRegistrationBlock = big.NewInt(450000)
 	config.PQConsensusBlock = big.NewInt(450001)
@@ -202,6 +206,7 @@ func TestPQMigrationForkSchedule(t *testing.T) {
 	config := *MainnetChainConfig
 	config.PQConsensusBlock = nil
 	config.PQRetireLegacyBlock = nil
+	config.PQStarkQCBlock = nil
 	config.PQTxBlock = big.NewInt(450000)
 	config.PQDefaultBlock = big.NewInt(450010)
 	config.PQMigrationDelayBlocks = 5
@@ -241,6 +246,7 @@ func TestPQRetireLegacyFork(t *testing.T) {
 	config.PQDefaultBlock = big.NewInt(450005)
 	config.PQMigrationDelayBlocks = 3
 	config.PQRetireLegacyBlock = big.NewInt(450008)
+	config.PQStarkQCBlock = nil
 	if err := config.CheckConfigForkOrder(); err != nil {
 		t.Fatal(err)
 	}
@@ -262,6 +268,27 @@ func TestPQRetireLegacyFork(t *testing.T) {
 	}
 	if err := config.CheckPQForkCompatibility(&changed, big.NewInt(450008)); err == nil {
 		t.Fatal("retirement schedule was changed after activation")
+	}
+}
+
+func TestPQStarkQCForkSchedule(t *testing.T) {
+	config := *MainnetChainConfig
+	config.PQStarkQCBlock = new(big.Int).Add(config.PQDefaultBlock, big.NewInt(1))
+	if err := config.CheckConfigForkOrder(); err != nil {
+		t.Fatal(err)
+	}
+	before := config
+	before.PQStarkQCBlock = new(big.Int).Sub(config.PQDefaultBlock, big.NewInt(1))
+	if err := before.CheckConfigForkOrder(); err == nil {
+		t.Fatal("allowed a STARK QC before PQ-only finality")
+	}
+	unscheduled := config
+	unscheduled.PQStarkQCBlock = nil
+	if err := unscheduled.CheckPQForkCompatibility(&config, config.PQDefaultBlock); err != nil {
+		t.Fatalf("future STARK QC fork schedule: %v", err)
+	}
+	if err := unscheduled.CheckPQForkCompatibility(&config, config.PQStarkQCBlock); err == nil {
+		t.Fatal("allowed a new STARK QC schedule at the stored head")
 	}
 }
 

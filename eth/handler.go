@@ -45,7 +45,6 @@ import (
 
 const (
 	softResponseLimit = 2 * 1024 * 1024 // Target maximum size of returned blocks, headers or node data.
-	estHeaderRlpSize  = 500             // Approximate size of an RLP encoded block header
 
 	// Keep the mining gate aligned with the short-range fetcher's queue limit.
 	maxObservedFetcherDistance = 32
@@ -509,11 +508,11 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 
 		// Gather headers until the fetch or network limits is reached
 		var (
-			bytes   common.StorageSize
-			headers []*types.Header
-			unknown bool
+			payloadSize uint64
+			headers     []rlp.RawValue
+			unknown     bool
 		)
-		for !unknown && len(headers) < int(query.Amount) && bytes < softResponseLimit && len(headers) < downloader.MaxHeaderFetch {
+		for !unknown && uint64(len(headers)) < query.Amount && payloadSize < softResponseLimit && len(headers) < downloader.MaxHeaderFetch {
 			// Retrieve the next header satisfying the query
 			var origin *types.Header
 			if hashMode {
@@ -532,8 +531,19 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 			if origin == nil {
 				break
 			}
-			headers = append(headers, origin)
-			bytes += estHeaderRlpSize
+			encoded, err := rlp.EncodeToBytes(origin)
+			if err != nil {
+				return fmt.Errorf("encode header %s: %w", origin.Number, err)
+			}
+			nextSize := payloadSize + uint64(len(encoded))
+			messageSize := rlp.ListSize(nextSize)
+			// An individual header may exceed the soft limit. Never send a
+			// response that its recipient would reject under the hard limit.
+			if messageSize > protocolMaxMsgSize || (len(headers) > 0 && messageSize > softResponseLimit) {
+				break
+			}
+			headers = append(headers, encoded)
+			payloadSize = nextSize
 
 			// Advance to the next header of the query
 			switch {
@@ -589,6 +599,14 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		var headers []*types.Header
 		if err := msg.Decode(&headers); err != nil {
 			return errResp(ErrDecode, "msg %v: %v", msg, err)
+		}
+		for _, header := range headers {
+			if header == nil || header.Number == nil {
+				return errResp(ErrDecode, "missing block header or number")
+			}
+			if err := header.CheckSignInfo(pm.blockchain.Config().IsPQStarkQC(header.Number)); err != nil {
+				return errResp(ErrDecode, "block header %s: %v", header.Number, err)
+			}
 		}
 		// If no headers were received, but we're expencting a checkpoint header, consider it that
 		if len(headers) == 0 && p.syncDrop != nil {
@@ -821,7 +839,7 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 			log.Warn("Propagated block has invalid body", "have", hash, "exp", request.Block.TxHash())
 			break // TODO(karalabe): return error eventually, but wait a few releases
 		}
-		if err := request.sanityCheck(); err != nil {
+		if err := request.sanityCheck(pm.blockchain.Config()); err != nil {
 			return err
 		}
 		request.Block.ReceivedAt = msg.ReceivedAt

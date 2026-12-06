@@ -2,7 +2,7 @@
 # with Go source code. If you know what GOPATH is then you probably
 # don't need to bother with make.
 
-.PHONY: cypher android ios cypher-cross evm all test clean
+.PHONY: cypher stark-qc android ios cypher-cross evm all test clean
 .PHONY: cypher-linux cypher-linux-386 cypher-linux-amd64 cypher-linux-mips64 cypher-linux-mips64le
 .PHONY: cypher-linux-arm cypher-linux-arm-5 cypher-linux-arm-6 cypher-linux-arm-7 cypher-linux-arm64
 .PHONY: cypher-darwin cypher-darwin-386 cypher-darwin-amd64
@@ -11,11 +11,33 @@
 GOBIN = ./build/bin
 GO ?= latest
 GORUN = env GO111MODULE=on GOFLAGS=-mod=mod go run
+CARGO ?= cargo
+RUSTFLAGS ?= -C target-cpu=native
+STARKQC_DIR := build/stark-qc
+STARKQC_ARCHIVE := $(STARKQC_DIR)/target/release/libcypher_stark_qc_worker.a
+-include $(STARKQC_DIR)/local.mk
 
-cypher:
-	$(GORUN) build/ci.go install ./cmd/cypher
+cypher: stark-qc
+	@# Go's build cache does not track the contents of static C libraries.
+	@worker_hash=$$(sha256sum "$(STARKQC_ARCHIVE)") && \
+		CGO_ENABLED=1 CGO_CFLAGS="$${CGO_CFLAGS:--O2 -g} -DCPH_STARK_QC_HASH_$${worker_hash%% *}" \
+		$(GORUN) build/ci.go install -tags starkqc ./cmd/cypher
 	@echo "Done building."
 	@echo "Run \"$(GOBIN)/cypher\" to launch cypher."
+
+stark-qc: $(STARKQC_DIR)/leanvm/.unpacked
+	@test "$$(go env GOOS)" = linux || { echo "The embedded STARK worker build requires Linux" >&2; exit 1; }
+	cd $(STARKQC_DIR) && sha256sum -c SHA256SUMS
+	cd $(STARKQC_DIR) && CPH_STARK_QC_GUEST_ELF="$(abspath $(STARKQC_DIR)/guest.elf)" \
+		CARGO_TARGET_DIR="$(abspath $(STARKQC_DIR)/target)" RUSTFLAGS="$(RUSTFLAGS)" \
+		$(CARGO) build --release --locked $(CARGO_STARK_FLAGS)
+
+$(STARKQC_DIR)/leanvm/.unpacked: $(STARKQC_DIR)/leanvm.tar.gz $(STARKQC_DIR)/SHA256SUMS
+	cd $(STARKQC_DIR) && sha256sum -c SHA256SUMS
+	@staging=$$(mktemp -d "$(STARKQC_DIR)/.leanvm.XXXXXXXX") && \
+		trap 'rm -rf "$$staging"' EXIT && \
+		tar -xzf "$(STARKQC_DIR)/leanvm.tar.gz" --strip-components=1 -C "$$staging" && \
+		touch "$$staging/.unpacked" && rm -rf "$(@D)" && mv "$$staging" "$(@D)"
 
 bootnode:
 	$(GORUN) build/ci.go install ./cmd/bootnode
