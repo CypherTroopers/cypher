@@ -78,16 +78,16 @@ var (
 		PetersburgBlock:        big.NewInt(182530),
 		IstanbulBlock:          big.NewInt(182530),
 		MuirGlacierBlock:       big.NewInt(182530),
-		PQBlock:                big.NewInt(390000),
-		PQKeyRegistrationBlock: big.NewInt(390000),
-		PQConsensusBlock:       big.NewInt(390020),
+		//PQBlock:                big.NewInt(390000),
+		//PQKeyRegistrationBlock: big.NewInt(390000),
+		//PQConsensusBlock:       big.NewInt(390020),
 
 		// Local rehearsal schedule for the isolated Chain ID 16166 network.
-		PQTxBlock:              big.NewInt(390154),
-		PQDefaultBlock:         big.NewInt(390161),
-		PQMigrationDelayBlocks: 5,
-		PQRetireLegacyBlock:    big.NewInt(390169),
-		PQStarkQCBlock:         big.NewInt(390366),
+		//PQTxBlock:              big.NewInt(390154),
+		//PQDefaultBlock:         big.NewInt(390161),
+		//PQMigrationDelayBlocks: 5,
+		//PQRetireLegacyBlock:    big.NewInt(390169),
+		//PQStarkQCBlock:         big.NewInt(390366),
 
 		Ethash: new(EthashConfig)}
 
