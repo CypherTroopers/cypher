@@ -10,13 +10,15 @@ import (
 	//	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cypherium/cypher/log"
+	"github.com/cypherium/cypher/metrics"
 	kcp "github.com/xtaci/kcp-go"
 )
 
-//----------------------------------------------------------------------------------------------------
+// ----------------------------------------------------------------------------------------------------
 const (
 	def_headerSize    = 6
 	def_MaxPacketSize = 10 * 1024 * 1024
@@ -24,6 +26,18 @@ const (
 
 var (
 	def_headerMagic = []byte{0xCC, 0xFF, 0xDD}
+
+	kcpHybridSessions   = metrics.NewRegisteredGauge("rnet/kcp/sessions/hybrid", nil)
+	kcpLegacySessions   = metrics.NewRegisteredGauge("rnet/kcp/sessions/legacy", nil)
+	kcpHybridHandshakes = metrics.NewRegisteredCounter("rnet/kcp/handshake/hybrid", nil)
+	kcpPQAuthHandshakes = metrics.NewRegisteredCounter("rnet/kcp/handshake/mldsa", nil)
+	kcpLegacyHandshakes = metrics.NewRegisteredCounter("rnet/kcp/handshake/legacy", nil)
+	kcpFailedHandshakes = metrics.NewRegisteredCounter("rnet/kcp/handshake/failed", nil)
+	kcpRequiredRejected = metrics.NewRegisteredCounter("rnet/kcp/handshake/pq_required", nil)
+	kcpLegacyFallbacks  = metrics.NewRegisteredCounter("rnet/kcp/handshake/fallback", nil)
+	kcpListenerBusy     = metrics.NewRegisteredCounter("rnet/kcp/handshake/listener_busy", nil)
+	kcpIdentityRejected = metrics.NewRegisteredCounter("rnet/kcp/pq/identity_rejected", nil)
+	kcpRecordsRejected  = metrics.NewRegisteredCounter("rnet/kcp/pq/records_rejected", nil)
 )
 
 //----------------------------------------------------------------------------------------------------
@@ -59,35 +73,112 @@ func NewKCPRouterWithListenAddr(sid *ServerIdentity, listenAddr string) (*Router
 	return r, nil
 }
 
-// KCPConn implements the Conn interface using plain, unencrypted KCP.
-type KCPConn struct {
-	// The connection used
-	//conn net.Conn
-	conn      *kcp.UDPSession
-	closed    bool
-	closedMut sync.Mutex
-	// So we only handle one receiving packet at a time
-	receiveMutex sync.Mutex
-	// So we only handle one sending packet at a time
-	sendMutex sync.Mutex
+// SetPQIdentity binds the committee signer to this KCP router.
+// Call it before starting the router or dialing peers.
+func (r *Router) SetPQIdentity(identity PQIdentity) {
+	if host, ok := r.host.(*KCPHost); ok {
+		host.pq.identity = identity
+	}
+}
 
+// SetPQAuthActivation supplies the chain-head rule for mandatory v2. Call it
+// before starting the router or dialing peers. The rule must be concurrency-safe.
+func (r *Router) SetPQAuthActivation(active func() bool) {
+	if host, ok := r.host.(*KCPHost); ok {
+		host.pq.requirePQAuth = active
+	}
+}
+
+// SetPQReachabilityMessage permits this one message type on an anonymous v2
+// session. Call it before the router starts.
+func (r *Router) SetPQReachabilityMessage(msgType MessageTypeID) {
+	r.pqReachabilityMessage = msgType
+}
+
+// PQAuthEnabled reports whether this router requires v2.
+func (r *Router) PQAuthEnabled() bool {
+	host, ok := r.host.(*KCPHost)
+	return ok && host.pq.effective().authenticate
+}
+
+// KCPConn implements the Conn interface using KCP with optional PQ encryption.
+type KCPConn struct {
+	conn         net.Conn
+	closed       bool
+	closedMut    sync.Mutex
+	pq           *pqSession
+	identity     PQIdentity
+	firstHead    *[def_headerSize]byte // legacy header read while selecting the protocol
+	activeGauge  metrics.Gauge         // guarded by closedMut
+	probePending atomic.Bool
+
+	receiveMutex sync.Mutex
+	sendMutex    sync.Mutex
 	counterSafe
 }
 
-// NewKCPConn will open a KCPConn to the given address.
-// In case of an error it returns a nil KCPConn and the error.
-func NewKCPConn(addr Address) (conn *KCPConn, err error) {
+// NewKCPConn opens a KCP connection using the configured encryption policy.
+func NewKCPConn(addr Address) (*KCPConn, error) {
+	return newKCPConn(addr, defaultPQOptions())
+}
+
+func newKCPConn(addr Address, opts pqOptions) (c *KCPConn, err error) {
+	opts = opts.effective()
+	defer func() { recordKCPHandshake(c, err) }()
+	conn, err := dialKCP(addr)
+	if err != nil {
+		return nil, err
+	}
+	c = &KCPConn{conn: conn, identity: opts.identity}
+	if !opts.enabled {
+		return c, nil
+	}
+	c.pq, err = clientPQHandshake(conn, opts, addr.NetworkAddress())
+	if err == nil {
+		log.Debug("rnet PQ session established", "remote", c.Remote(), "outbound", true, "signed", len(c.pq.peerKey) != 0)
+		return c, nil
+	}
+	c.Close()
+	if opts.required || !errors.Is(err, errPQNoReply) {
+		return nil, fmt.Errorf("rnet PQ dial: %w", err)
+	}
+	kcpLegacyFallbacks.Inc(1)
+	log.Debug("rnet PQ probe timed out, retrying legacy", "remote", addr)
+	legacy, err := dialKCP(addr)
+	if err != nil {
+		return nil, err
+	}
+	return &KCPConn{conn: legacy}, nil
+}
+
+func recordKCPHandshake(c *KCPConn, err error) {
+	switch {
+	case err != nil:
+		kcpFailedHandshakes.Inc(1)
+		if errors.Is(err, errPQRequired) {
+			kcpRequiredRejected.Inc(1)
+		}
+		if errors.Is(err, errPQIdentity) {
+			kcpIdentityRejected.Inc(1)
+		}
+	case c.pq != nil:
+		kcpHybridHandshakes.Inc(1)
+		if c.pq.auth != nil && c.pq.auth.mutual() {
+			kcpPQAuthHandshakes.Inc(1)
+		}
+	default:
+		kcpLegacyHandshakes.Inc(1)
+	}
+}
+
+func dialKCP(addr Address) (*kcp.UDPSession, error) {
 	netAddr := addr.NetworkAddress()
+	var err error
 	for i := 1; i <= MaxRetryConnect; i++ {
-		//c, err := net.Dial("tcp", netAddr)
-		//c, err := net.DialTimeout("tcp", netAddr, 60*time.Second)
 		var c *kcp.UDPSession
 		c, err = kcp.DialWithOptions(netAddr, nil, 10, 3)
 		if err == nil {
-			conn = &KCPConn{
-				conn: c,
-			}
-			return
+			return c, nil
 		}
 		if i < MaxRetryConnect {
 			time.Sleep(WaitRetry)
@@ -96,7 +187,7 @@ func NewKCPConn(addr Address) (conn *KCPConn, err error) {
 	if err == nil {
 		err = ErrTimeout
 	}
-	return
+	return nil, err
 }
 
 // Receive get the bytes from the connection then decodes the buffer.
@@ -105,6 +196,9 @@ func NewKCPConn(addr Address) (conn *KCPConn, err error) {
 func (c *KCPConn) Receive() (env *Envelope, e error) {
 	buff, err := c.receiveRaw()
 	if err != nil {
+		if errors.Is(err, errPQRecord) {
+			kcpRecordsRejected.Inc(1)
+		}
 		return nil, err
 	}
 
@@ -134,53 +228,58 @@ func (c *KCPConn) receiveRaw() ([]byte, error) {
 	c.receiveMutex.Lock()
 	defer c.receiveMutex.Unlock()
 
-	headBuf := make([]byte, def_headerSize)
-	c.setReadDeadline(ReadTimeout)
-	_, err := io.ReadFull(c.conn, headBuf)
-	c.setReadDeadline(0)
-	if err != nil {
-		//log.Debug("read message header fail", "error", err)
-		return nil, err
-	}
-
-	// Check the message header
-	total := readInt24(headBuf)
-	if headBuf[3] != def_headerMagic[0] || headBuf[4] != def_headerMagic[1] || headBuf[5] != def_headerMagic[2] {
-		err := fmt.Errorf("Buffer head not match! ")
-		log.Info("receiveRaw", "header check fail", "error", err)
-		return nil, err
-	}
-
-	if total > def_MaxPacketSize {
-		return nil, fmt.Errorf("%v sends too big packet: %v>%v", c.conn.RemoteAddr().String(), total, def_MaxPacketSize)
-	}
-
-	b := make([]byte, total)
-	//------------------------------------------------------------------------------
-	var read uint32
-	var buffer bytes.Buffer
-	for read < total {
-		// Read the size of the next packet.
+	var headBuf [def_headerSize]byte
+	if c.firstHead != nil {
+		headBuf, c.firstHead = *c.firstHead, nil
+	} else {
 		c.setReadDeadline(ReadTimeout)
-		n, err := c.conn.Read(b)
+		_, err := io.ReadFull(c.conn, headBuf[:])
 		c.setReadDeadline(0)
-		// Quit if there is an error.
 		if err != nil {
-			c.updateRx(def_headerSize + uint64(read))
-			return nil, handleError(err)
+			if c.pq != nil {
+				c.Close()
+			}
+			return nil, err
 		}
-		// Append the read bytes into the buffer.
-		if _, err := buffer.Write(b[:n]); err != nil {
-			log.Error("receiveRaw", "Couldn't write to buffer:", err)
-		}
-		read += uint32(n)
-		b = b[n:]
 	}
 
-	// register how many bytes we read. (4 is for the frame size
-	// that we read up above).
-	c.updateRx(def_headerSize + uint64(read))
-	return buffer.Bytes(), nil
+	total := readInt24(headBuf[:])
+	if !bytes.Equal(headBuf[3:], def_headerMagic) || total > c.maxRecordSize() {
+		if c.pq != nil {
+			c.Close()
+			return nil, errPQRecord
+		}
+		return nil, fmt.Errorf("invalid rnet frame header from %v (length %d)", c.Remote(), total)
+	}
+	if c.pq != nil && total < pqTagSize {
+		c.Close()
+		return nil, errPQRecord
+	}
+	b := make([]byte, total)
+	c.setReadDeadline(ReadTimeout)
+	n, err := io.ReadFull(c.conn, b)
+	c.setReadDeadline(0)
+	c.updateRx(def_headerSize + uint64(n))
+	if err != nil {
+		if c.pq != nil {
+			c.Close()
+		}
+		return nil, handleError(err)
+	}
+	if c.pq != nil {
+		b, err = c.pq.receive.open(headBuf, b)
+		if err != nil {
+			c.Close()
+		}
+	}
+	return b, err
+}
+
+func (c *KCPConn) maxRecordSize() uint32 {
+	if c.pq != nil && c.pq.auth != nil && !c.pq.auth.mutual() {
+		return pqProbeMaxRecord
+	}
+	return def_MaxPacketSize
 }
 
 // Send converts the NetworkMessage into an ApplicationMessage
@@ -197,38 +296,38 @@ func (c *KCPConn) Send(msg Message) (uint64, error) {
 	return c.sendRaw(b)
 }
 
-// sendRaw writes the number of bytes of the message to the network then the
-// whole message b in slices of size maxChunkSize.
-// In case of an error it aborts.
+// sendRaw writes one frame. The caller must hold sendMutex.
 func (c *KCPConn) sendRaw(b []byte) (uint64, error) {
-	// First write the size
-	packetSize := uint32(len(b))
-
-	headBuf := make([]byte, def_headerSize)
-	putInt24(packetSize, headBuf)
-	copy(headBuf[3:], def_headerMagic)
-
-	if _, err := c.conn.Write(headBuf); err != nil {
-		return 0, err
+	size := len(b)
+	if c.pq != nil {
+		size += pqTagSize
 	}
-
-	// Then send everything through the connection
-	// Send chunk by chunk
-	//	log.Lvl5("Sending from", c.conn.LocalAddr(), "to", c.conn.RemoteAddr())
-	var sent uint32
-	for sent < packetSize {
-		n, err := c.conn.Write(b[sent:])
+	if maxSize := c.maxRecordSize(); uint64(size) > uint64(maxSize) {
+		return 0, fmt.Errorf("rnet packet size %d exceeds %d", size, maxSize)
+	}
+	headBuf := pqHeader(def_headerMagic, uint32(size))
+	if c.pq != nil {
+		var err error
+		b, err = c.pq.send.seal(headBuf, b)
 		if err != nil {
-			sentLen := def_headerSize + uint64(sent)
-			c.updateTx(sentLen)
-			return sentLen, handleError(err)
+			c.Close()
+			return 0, err
 		}
-		sent += uint32(n)
 	}
-	// update stats on the connection. Plus 4 for the uint32 for the frame size.
-	sentLen := def_headerSize + uint64(sent)
-	c.updateTx(sentLen)
-	return sentLen, nil
+	sent, err := writeKCPBytes(c.conn, headBuf[:])
+	if err == nil {
+		var bodySent int
+		bodySent, err = writeKCPBytes(c.conn, b)
+		sent += bodySent
+	}
+	c.updateTx(uint64(sent))
+	if err != nil {
+		if c.pq != nil {
+			c.Close()
+		}
+		return uint64(sent), handleError(err)
+	}
+	return uint64(sent), nil
 }
 
 // Remote returns the name of the peer at the end point of
@@ -247,7 +346,7 @@ func (c *KCPConn) Type() ConnType {
 	return PlainKCP
 }
 
-//IsClosed  return connection closing
+// IsClosed  return connection closing
 func (c *KCPConn) IsClosed() bool {
 	c.closedMut.Lock()
 	defer c.closedMut.Unlock()
@@ -256,6 +355,23 @@ func (c *KCPConn) IsClosed() bool {
 
 // Close the connection.
 // Returns error if it couldn't close the connection.
+// trackSession counts open KCP connections that have reached the router.
+func (c *KCPConn) trackSession() {
+	if !metrics.Enabled {
+		return
+	}
+	c.closedMut.Lock()
+	defer c.closedMut.Unlock()
+	if c.closed || c.activeGauge != nil {
+		return
+	}
+	c.activeGauge = kcpLegacySessions
+	if c.pq != nil {
+		c.activeGauge = kcpHybridSessions
+	}
+	c.activeGauge.Inc(1)
+}
+
 func (c *KCPConn) Close() error {
 	c.closedMut.Lock()
 	defer c.closedMut.Unlock()
@@ -264,6 +380,9 @@ func (c *KCPConn) Close() error {
 	}
 	err := c.conn.Close()
 	c.closed = true
+	if c.activeGauge != nil {
+		c.activeGauge.Dec(1)
+	}
 	if err != nil {
 		handleError(err)
 	}
@@ -281,14 +400,20 @@ func handleError(err error) error {
 		return ErrEOF
 	}
 
-	netErr, ok := err.(net.Error)
-	if !ok {
-		return ErrUnknown
-	}
-	if netErr.Timeout() {
+	if isKCPTimeout(err) {
 		return ErrTimeout
 	}
 	return ErrUnknown
+}
+
+func isKCPTimeout(err error) bool {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	// The pinned kcp-go version reports its deadline with an unexported
+	// "timeout" error that does not implement net.Error.
+	return err.Error() == "timeout"
 }
 
 // KCPListener implements the Host-interface using Kcp as a communication
@@ -314,6 +439,8 @@ type KCPListener struct {
 
 	// Is this a KCP or a TLS listener?
 	conntype ConnType
+	pq       pqOptions
+	pending  chan struct{}
 }
 
 // NewKCPListener returns a KCPListener. This function binds globally using
@@ -341,6 +468,8 @@ func NewKCPListenerWithListenAddr(addr Address, listenAddr string) (*KCPListener
 		conntype:     addr.ConnType(),
 		quit:         make(chan bool),
 		quitListener: make(chan bool),
+		pq:           defaultPQOptions(),
+		pending:      make(chan struct{}, pqMaxPending),
 	}
 	listenOn, err := getListenAddress(addr, listenAddr)
 	if err != nil {
@@ -355,80 +484,106 @@ func NewKCPListenerWithListenAddr(addr Address, listenAddr string) (*KCPListener
 	return t, nil
 }
 
-// Listen starts to listen for incoming connections and calls fn for every
-// connection-request it receives.
-// If the connection is closed, an error will be returned.
+// Listen accepts KCP sessions, with protocol selection performed before delivery.
 func (t *KCPListener) Listen(fn func(Conn)) error {
-	receiver := func(tc Conn) {
-		go fn(tc)
-	}
-	return t.listen(receiver)
-}
-
-// listen is the private function that takes a function that takes a KCPConn.
-// That way we can control what to do of the KCPConn before returning it to the
-// function given by the user. fn is called in the same routine.
-func (t *KCPListener) listen(fn func(Conn)) error {
 	t.listeningLock.Lock()
-	if t.closed == true {
+	if t.closed {
 		t.listeningLock.Unlock()
 		return nil
 	}
-	log.Info("Listener Start !!")
-
+	if t.listening {
+		t.listeningLock.Unlock()
+		return errors.New("rnet listener already started")
+	}
 	t.listening = true
 	t.listeningLock.Unlock()
+	defer close(t.quitListener)
+
 	for {
 		conn, err := t.listener.AcceptKCP()
 		if err != nil {
 			select {
 			case <-t.quit:
-				t.quitListener <- true
 				return nil
 			default:
-			}
-			continue
-		}
-		c := KCPConn{conn: conn}
-		fn(&c)
-	}
-}
-
-// Stop the listener. It waits till all connections are closed
-// and returned from.
-// If there is no listener it will return an error.
-func (t *KCPListener) Stop() error {
-	// lets see if we launched a listening routing
-	t.listeningLock.Lock()
-	defer t.listeningLock.Unlock()
-
-	log.Info("Listener Stop !!")
-
-	close(t.quit)
-
-	if t.listener != nil {
-		if err := t.listener.Close(); err != nil {
-			if handleError(err) != ErrClosed {
 				return err
 			}
 		}
-	}
-	var stop bool
-	if t.listening {
-		for !stop {
-			select {
-			case <-t.quitListener:
-				stop = true
-			case <-time.After(time.Millisecond * 50):
-				continue
-			}
+		c := &KCPConn{conn: conn, identity: t.pq.identity}
+		if !t.pq.effective().enabled {
+			recordKCPHandshake(c, nil)
+			go fn(c)
+			continue
+		}
+		select {
+		case t.pending <- struct{}{}:
+			go t.acceptPQ(c, fn)
+		default:
+			kcpListenerBusy.Inc(1)
+			c.Close()
 		}
 	}
+}
 
-	t.quit = make(chan bool)
-	t.listening = false
-	t.closed = true
+func (t *KCPListener) acceptPQ(c *KCPConn, fn func(Conn)) {
+	err := t.negotiatePQ(c)
+	recordKCPHandshake(c, err)
+	<-t.pending
+	if err != nil {
+		c.Close()
+		log.Debug("rnet handshake rejected", "remote", c.Remote(), "err", err)
+		return
+	}
+	select {
+	case <-t.quit:
+		c.Close()
+	default:
+		fn(c)
+	}
+}
+
+func (t *KCPListener) negotiatePQ(c *KCPConn) error {
+	opts := t.pq.effective()
+	c.conn.SetDeadline(time.Now().Add(pqHandshakeTimeout))
+	defer c.conn.SetDeadline(time.Time{})
+	var header [def_headerSize]byte
+	if _, err := io.ReadFull(c.conn, header[:]); err != nil {
+		return err
+	}
+	switch {
+	case bytes.Equal(header[3:], pqMagic):
+		var err error
+		c.pq, err = serverPQHandshake(c.conn, header, opts)
+		if err != nil {
+			return err
+		}
+		log.Debug("rnet PQ session established", "remote", c.Remote(), "outbound", false, "signed", len(c.pq.peerKey) != 0)
+	case bytes.Equal(header[3:], def_headerMagic):
+		if opts.required || opts.authenticate {
+			return errPQRequired
+		}
+		c.firstHead = &header
+	default:
+		return errPQHandshake
+	}
 	return nil
+}
+
+// Stop closes the listener and waits for the accept loop.
+func (t *KCPListener) Stop() error {
+	t.listeningLock.Lock()
+	defer t.listeningLock.Unlock()
+	if t.closed {
+		return ErrClosed
+	}
+	t.closed = true
+	close(t.quit)
+	err := t.listener.Close()
+	if t.listening {
+		<-t.quitListener
+		t.listening = false
+	}
+	return err
 }
 
 // Address returns the listening address.
@@ -507,7 +662,7 @@ func NewKCPHostWithListenAddr(sid *ServerIdentity, listenAddr string) (*KCPHost,
 func (t *KCPHost) Connect(si *ServerIdentity) (Conn, error) {
 	switch si.Address.ConnType() {
 	case PlainKCP:
-		c, err := NewKCPConn(si.Address)
+		c, err := newKCPConn(si.Address, t.pq)
 		return c, err
 	case InvalidConnType:
 		return nil, errors.New("This address is not correctly formatted: " + si.Address.String())

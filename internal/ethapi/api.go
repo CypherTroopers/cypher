@@ -21,15 +21,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/cypherium/cypher/accounts"
+	"github.com/cypherium/cypher/accounts/abi"
+	"github.com/cypherium/cypher/accounts/keystore"
+	"github.com/davecgh/go-spew/spew"
 	"math/big"
 	"net"
 	"strings"
 	"sync/atomic"
 	"time"
-	"github.com/cypherium/cypher/accounts"
-	"github.com/cypherium/cypher/accounts/abi"
-	"github.com/cypherium/cypher/accounts/keystore"
-	"github.com/davecgh/go-spew/spew"
 
 	//"github.com/cypherium/cypher/accounts/scwallet"
 	"github.com/cypherium/cypher/common"
@@ -38,6 +38,7 @@ import (
 	"github.com/cypherium/cypher/consensus/clique"
 	"github.com/cypherium/cypher/consensus/ethash"
 	"github.com/cypherium/cypher/core"
+	"github.com/cypherium/cypher/core/state"
 	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/core/vm"
 	"github.com/cypherium/cypher/crypto"
@@ -45,9 +46,9 @@ import (
 	"github.com/cypherium/cypher/p2p"
 	"github.com/cypherium/cypher/params"
 
+	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/rlp"
 	"github.com/cypherium/cypher/rpc"
-	"github.com/cypherium/cypher/reconfig/bftview"
 )
 
 type TransactionType uint8
@@ -623,17 +624,17 @@ func (s *PublicBlockChainAPI) KeyBlockNumber() hexutil.Uint64 {
 	return hexutil.Uint64(keyblock.NumberU64())
 }
 
-func (s *PublicBlockChainAPI) RescueCommittee(args bftview.RescueCommitteeArgs) (bool, error) {
-    committee, keyBlockHash, err := s.b.RescueCommittee(args.ConfigPath)
-    if err != nil {
-        return false, err
-    }
+func (s *PublicBlockChainAPI) RescueCommittee(ctx context.Context, args bftview.RescueCommitteeArgs) (bool, error) {
+	committee, keyBlockHash, err := s.b.RescueCommittee(ctx, args.ConfigPath)
+	if err != nil {
+		return false, err
+	}
 	if (keyBlockHash == common.Hash{}) {
-        return false, errors.New("key block hash is empty (invalid config)")
-    }
-    keyblock := s.b.GetKeyBlockChain().GetBlockByHash(keyBlockHash)
-    bftview.SetRescueMode(keyblock.NumberU64(), keyblock.Hash(), committee)
-    return true, nil
+		return false, errors.New("key block hash is empty (invalid config)")
+	}
+	keyblock := s.b.GetKeyBlockChain().GetBlockByHash(keyBlockHash)
+	bftview.SetRescueMode(keyblock.NumberU64(), keyblock.Hash(), committee)
+	return true, nil
 }
 
 // GetBalance returns the amount of wei for the given address in the state of the
@@ -741,10 +742,10 @@ func (s *PublicBlockChainAPI) GetHeaderByHash(ctx context.Context, hash common.H
 }
 
 // GetBlockByNumber returns the requested canonical block.
-// * When blockNr is -1 the chain head is returned.
-// * When blockNr is -2 the pending chain head is returned.
-// * When fullTx is true all transactions in the block are returned, otherwise
-//   only the transaction hash is returned.
+//   - When blockNr is -1 the chain head is returned.
+//   - When blockNr is -2 the pending chain head is returned.
+//   - When fullTx is true all transactions in the block are returned, otherwise
+//     only the transaction hash is returned.
 func (s *PublicBlockChainAPI) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber, fullTx bool) (map[string]interface{}, error) {
 	block, err := s.b.BlockByNumber(ctx, number)
 	if block != nil && err == nil {
@@ -871,6 +872,7 @@ func (s *PublicBlockChainAPI) GetCommitteeMember(ctx context.Context, blockNr rp
 	}
 	return nil, err
 }
+
 // GetCode returns the code stored at the given address in the state for the given block number.
 func (s *PublicBlockChainAPI) GetCode(ctx context.Context, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
 	state, _, err := s.b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHash)
@@ -895,6 +897,7 @@ func (s *PublicBlockChainAPI) GetStorageAt(ctx context.Context, address common.A
 
 // CallArgs represents the arguments for a call.
 type CallArgs struct {
+	Type     *hexutil.Uint64 `json:"type,omitempty"`
 	From     *common.Address `json:"from"`
 	To       *common.Address `json:"to"`
 	Gas      *hexutil.Uint64 `json:"gas"`
@@ -904,7 +907,18 @@ type CallArgs struct {
 }
 
 // ToMessage converts CallArgs to the Message type used by the core evm
-func (args *CallArgs) ToMessage(globalGasCap uint64) types.Message {
+func (args *CallArgs) ToMessage(globalGasCap uint64) (types.Message, error) {
+	txType := types.LegacyTxType
+	if args.Type != nil {
+		value := uint64(*args.Type)
+		if value > 255 {
+			return types.Message{}, fmt.Errorf("%w: 0x%x", types.ErrTxTypeNotSupported, value)
+		}
+		txType = uint8(value)
+		if txType != types.LegacyTxType && txType != types.PQTxType && !types.IsPQMigrationType(txType) {
+			return types.Message{}, fmt.Errorf("%w: 0x%x", types.ErrTxTypeNotSupported, value)
+		}
+	}
 	// Set sender address or use zero address if none specified.
 	var addr common.Address
 	if args.From != nil {
@@ -938,8 +952,21 @@ func (args *CallArgs) ToMessage(globalGasCap uint64) types.Message {
 		data = []byte(*args.Data)
 	}
 
-	msg := types.NewMessage(addr, args.To, 0, value, gas, gasPrice, data, false)
-	return msg
+	msg := types.NewMessageWithType(txType, addr, args.To, 0, value, gas, gasPrice, data, false)
+	return msg, nil
+}
+
+func (args *CallArgs) validateMessage(config *params.ChainConfig, number *big.Int, msg types.Message) error {
+	if args.Type == nil {
+		return nil
+	}
+	if config == nil {
+		return errors.New("chain configuration is unavailable")
+	}
+	if err := types.CheckTransactionType(config, number, msg.Type()); err != nil {
+		return err
+	}
+	return types.ValidatePQMessageFields(msg.Type(), config.ChainID, msg.From(), msg.To(), msg.Value(), msg.Data())
 }
 
 // account indicates the overriding fields of account during the execution of
@@ -957,12 +984,31 @@ type account struct {
 }
 
 func DoCall(ctx context.Context, b Backend, args CallArgs, blockNrOrHash rpc.BlockNumberOrHash, overrides map[common.Address]account, vmCfg vm.Config, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {
-	defer func(start time.Time) { log.Debug("Executing EVM call finished", "runtime", time.Since(start)) }(time.Now())
-
 	state, header, err := b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHash)
-	if state == nil || err != nil {
+	if err != nil {
 		return nil, err
 	}
+	return doCallWithState(ctx, b, args, state, header, overrides, vmCfg, timeout, globalGasCap)
+}
+
+// doCallWithState executes against a copy of a fixed state/header pair. Gas
+// estimation reuses that pair so a changing head cannot cross a fork halfway
+// through its binary search or consume a migration commitment between trials.
+func doCallWithState(ctx context.Context, b Backend, args CallArgs, state *state.StateDB, header *types.Header, overrides map[common.Address]account, vmCfg vm.Config, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {
+	defer func(start time.Time) { log.Debug("Executing EVM call finished", "runtime", time.Since(start)) }(time.Now())
+	if state == nil || header == nil || header.Number == nil {
+		return nil, errors.New("state or block header is unavailable")
+	}
+	msg, err := args.ToMessage(globalGasCap)
+	if err != nil {
+		return nil, err
+	}
+	// An untyped eth_call is a read-only EVM query, even after P3. Explicitly
+	// typed simulations must satisfy the transaction's fork and payload rules.
+	if err := args.validateMessage(b.ChainConfig(), header.Number, msg); err != nil {
+		return nil, err
+	}
+	state = state.Copy()
 	// Override the fields of specified contracts before execution.
 	for addr, account := range overrides {
 		// Override account nonce.
@@ -1004,7 +1050,6 @@ func DoCall(ctx context.Context, b Backend, args CallArgs, blockNrOrHash rpc.Blo
 	defer cancel()
 
 	// Get a new instance of the EVM.
-	msg := args.ToMessage(globalGasCap)
 	evm, vmError, err := b.GetEVM(ctx, msg, state, header)
 	if err != nil {
 		return nil, err
@@ -1089,9 +1134,38 @@ func (s *PublicBlockChainAPI) Call(ctx context.Context, args CallArgs, blockNrOr
 }
 
 func DoEstimateGas(ctx context.Context, b Backend, args CallArgs, blockNrOrHash rpc.BlockNumberOrHash, gasCap uint64) (hexutil.Uint64, error) {
+	// Estimation asks whether a transaction can be included. Unlike an
+	// untyped eth_call query, an omitted type here means a legacy transaction
+	// and must obey the P3 cutoff.
+	if args.Type == nil {
+		legacy := hexutil.Uint64(types.LegacyTxType)
+		args.Type = &legacy
+	}
+	msg, err := args.ToMessage(gasCap)
+	if err != nil {
+		return 0, err
+	}
+	state, header, err := b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHash)
+	if err != nil {
+		return 0, err
+	}
+	if state == nil || header == nil || header.Number == nil {
+		return 0, errors.New("state or block header is unavailable")
+	}
+	if err := args.validateMessage(b.ChainConfig(), header.Number, msg); err != nil {
+		return 0, err
+	}
+	intrinsic, err := core.IntrinsicGas(msg.Data(), msg.To() == nil)
+	if err != nil {
+		return 0, err
+	}
+	if intrinsic > math.MaxUint64-msg.IntrinsicGasOverhead() {
+		return 0, core.ErrGasUintOverflow
+	}
+	intrinsic += msg.IntrinsicGasOverhead()
 	// Binary search the gas requirement, as it may be higher than the amount used
 	var (
-		lo  uint64 = params.TxGas - 1
+		lo  uint64 = intrinsic - 1
 		hi  uint64
 		cap uint64
 	)
@@ -1103,19 +1177,10 @@ func DoEstimateGas(ctx context.Context, b Backend, args CallArgs, blockNrOrHash 
 	if args.Gas != nil && uint64(*args.Gas) >= params.TxGas {
 		hi = uint64(*args.Gas)
 	} else {
-		// Retrieve the block to act as the gas ceiling
-		block, err := b.BlockByNumberOrHash(ctx, blockNrOrHash)
-		if err != nil {
-			return 0, err
-		}
-		hi = block.GasLimit()
+		hi = header.GasLimit
 	}
 	// Recap the highest gas limit with account's available balance.
 	if args.GasPrice != nil && args.GasPrice.ToInt().BitLen() != 0 {
-		state, _, err := b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHash)
-		if err != nil {
-			return 0, err
-		}
 		balance := state.GetBalance(*args.From) // from can't be nil
 		available := new(big.Int).Set(balance)
 		if args.Value != nil {
@@ -1148,7 +1213,7 @@ func DoEstimateGas(ctx context.Context, b Backend, args CallArgs, blockNrOrHash 
 	executable := func(gas uint64) (bool, *core.ExecutionResult, error) {
 		args.Gas = (*hexutil.Uint64)(&gas)
 
-		result, err := DoCall(ctx, b, args, blockNrOrHash, nil, vm.Config{}, 0, gasCap)
+		result, err := doCallWithState(ctx, b, args, state, header, nil, vm.Config{}, 0, gasCap)
 		if err != nil {
 			if errors.Is(err, core.ErrIntrinsicGas) {
 				return true, nil, nil // Special case, raise gas limit
@@ -1159,7 +1224,7 @@ func DoEstimateGas(ctx context.Context, b Backend, args CallArgs, blockNrOrHash 
 	}
 	// Execute the binary search and hone in on an executable gas limit
 	for lo+1 < hi {
-		mid := (hi + lo) / 2
+		mid := lo + (hi-lo)/2
 		failed, _, err := executable(mid)
 
 		// If the error is not nil(consensus error), it means the provided message
@@ -1282,6 +1347,8 @@ func RPCMarshalHeader(head *types.Header) map[string]interface{} {
 		"timestamp":        hexutil.Uint64(head.Time),
 		"blockType":        head.BlockType,
 		"keyHash":          head.KeyHash,
+		"keyInfo":          hexutil.Bytes(head.KeyInfo),
+		"signInfo":         head.SignInfo,
 		"transactionsRoot": head.TxHash,
 		"receiptsRoot":     head.ReceiptHash,
 	}
@@ -1393,9 +1460,14 @@ type RPCTransaction struct {
 	To               *common.Address `json:"to"`
 	TransactionIndex *hexutil.Uint64 `json:"transactionIndex"`
 	Value            *hexutil.Big    `json:"value"`
-	V                *hexutil.Big    `json:"v"`
-	R                *hexutil.Big    `json:"r"`
-	S                *hexutil.Big    `json:"s"`
+	V                *hexutil.Big    `json:"v,omitempty"`
+	R                *hexutil.Big    `json:"r,omitempty"`
+	S                *hexutil.Big    `json:"s,omitempty"`
+	Type             hexutil.Uint64  `json:"type,omitempty"`
+	ChainID          *hexutil.Big    `json:"chainId,omitempty"`
+	ParamID          hexutil.Uint64  `json:"paramId,omitempty"`
+	PublicKey        hexutil.Bytes   `json:"publicKey,omitempty"`
+	Signature        hexutil.Bytes   `json:"signature,omitempty"`
 }
 
 // newRPCTransaction returns a transaction that will serialize to the RPC
@@ -1421,6 +1493,12 @@ func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber
 		V:        (*hexutil.Big)(v),
 		R:        (*hexutil.Big)(r),
 		S:        (*hexutil.Big)(s),
+	}
+	if tx.IsPQ() {
+		paramID, publicKey, signature := tx.PQSignatureFields()
+		result.Type = hexutil.Uint64(tx.Type())
+		result.ChainID = (*hexutil.Big)(tx.ChainId())
+		result.ParamID, result.PublicKey, result.Signature = hexutil.Uint64(paramID), publicKey, signature
 	}
 	if blockHash != (common.Hash{}) {
 		result.BlockHash = &blockHash
@@ -1450,7 +1528,7 @@ func newRPCRawTransactionFromBlockIndex(b *types.Block, index uint64) hexutil.By
 	if index >= uint64(len(txs)) {
 		return nil
 	}
-	blob, _ := rlp.EncodeToBytes(txs[index])
+	blob, _ := txs[index].MarshalBinary()
 	return blob
 }
 
@@ -1581,8 +1659,7 @@ func (s *PublicTransactionPoolAPI) GetRawTransactionByHash(ctx context.Context, 
 			return nil, nil
 		}
 	}
-	// Serialize to RLP and return
-	return rlp.EncodeToBytes(tx)
+	return tx.MarshalBinary()
 }
 
 // GetTransactionReceipt returns the transaction receipt for the given transaction hash.
@@ -1619,8 +1696,17 @@ func (s *PublicTransactionPoolAPI) GetTransactionReceipt(ctx context.Context, ha
 		"logs":              receipt.Logs,
 		"logsBloom":         receipt.Bloom,
 	}
+	if tx.IsPQ() {
+		fields["type"] = hexutil.Uint64(tx.Type())
+	}
 
-	fields["status"] = hexutil.Uint(0x01)
+	if len(receipt.PostState) == 0 {
+		fields["status"] = hexutil.Uint64(receipt.Status)
+	} else {
+		// Pre-Byzantium receipts store a state root instead of an execution
+		// status. Keep the historical RPC response for those receipts.
+		fields["status"] = hexutil.Uint64(types.ReceiptStatusSuccessful)
+	}
 
 	if receipt.Logs == nil {
 		fields["logs"] = [][]*types.Log{}
@@ -1735,13 +1821,16 @@ func (args *SendTxArgs) toTransaction() *types.Transaction {
 // SubmitTransaction is a helper function that submits tx to txPool and logs a message.
 func SubmitTransaction(ctx context.Context, b Backend, tx *types.Transaction, sync bool) (common.Hash, error) {
 	log.Info("SubmitTransaction", "tx chainid", tx.ChainId(), "tx ", tx.V())
+	config, blockNumber := b.ChainConfig(), b.CurrentBlock().Number()
+	if err := types.CheckTransactionType(config, new(big.Int).Add(blockNumber, big.NewInt(1)), tx.Type()); err != nil {
+		return common.Hash{}, err
+	}
 	// If the transaction fee cap is already specified, ensure the
 	// fee of the given transaction is _reasonable_.
 	if err := checkTxFee(tx.GasPrice(), tx.Gas(), b.RPCTxFeeCap()); err != nil {
 		return common.Hash{}, err
 	}
-	var signer types.Signer
-	signer = types.MakeSignerAutoJudgement(b.ChainConfig(), b.CurrentBlock().Number(), tx.V())
+	signer := types.MakeSignerForTransaction(config, blockNumber, tx)
 	from, err := types.Sender(signer, tx)
 	if err != nil {
 		return common.Hash{}, err
@@ -1944,7 +2033,7 @@ func (s *PublicTransactionPoolAPI) AutoTransaction(ctx context.Context, run int,
 func (s *PublicTransactionPoolAPI) SendRawTransaction(ctx context.Context, encodedTx hexutil.Bytes) (common.Hash, error) {
 	log.Info("SendRawTransaction")
 	tx := new(types.Transaction)
-	if err := rlp.DecodeBytes(encodedTx, tx); err != nil {
+	if err := tx.UnmarshalBinary(encodedTx); err != nil {
 		return common.Hash{}, err
 	}
 	return SubmitTransaction(ctx, s.b, tx, true)
@@ -2068,6 +2157,9 @@ func (s *PublicTransactionPoolAPI) Resend(ctx context.Context, sendArgs SendTxAr
 		return common.Hash{}, err
 	}
 	for _, p := range pending {
+		if p.IsPQ() {
+			continue // Replacements for native PQ accounts are signed offline.
+		}
 		var signer types.Signer = types.HomesteadSigner{}
 		if p.Protected() {
 			signer = types.NewEIP155Signer(p.ChainId())

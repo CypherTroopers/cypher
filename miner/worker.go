@@ -75,10 +75,11 @@ type worker struct {
 	chain   *core.KeyBlockChain // todo: should be the key block
 	chainDb ethdb.Database
 
-	pubKey    ed25519.PublicKey
-	coinBase  common.Address
-	currentMu sync.Mutex
-	current   *Work
+	pubKey               ed25519.PublicKey
+	pqProof, pqOnlyProof string // guarded by mu
+	coinBase             common.Address
+	currentMu            sync.Mutex
+	current              *Work
 
 	IP         []byte
 	stopCommit chan chan bool
@@ -185,12 +186,30 @@ func (self *worker) unregister(agent Agent) {
 
 func (self *worker) autoCommit() {
 	log.Info("Miner worker start auto-committing")
+	var txHead chan core.ChainHeadEvent
+	var pqOnly bool
+	if self.config.PQRetireLegacyBlock != nil {
+		txHead = make(chan core.ChainHeadEvent, chainHeadChanSize)
+		sub := self.eth.BlockChain().SubscribeChainHeadEvent(txHead)
+		defer sub.Unsubscribe()
+		next := new(big.Int).Add(self.eth.BlockChain().CurrentBlock().Number(), common.Big1)
+		pqOnly = self.config.IsPQRetireLegacy(next)
+	}
 	if bftview.IamMember() < 0 {
 		self.commitNewWork()
 	}
 
 	for {
 		select {
+		case <-txHead:
+			next := new(big.Int).Add(self.eth.BlockChain().CurrentBlock().Number(), common.Big1)
+			retired := self.config.IsPQRetireLegacy(next)
+			if retired != pqOnly {
+				pqOnly = retired
+				if bftview.IamMember() < 0 && self.isRunning() {
+					self.commitNewWork()
+				}
+			}
 		case <-self.keyHeadCh:
 			if bftview.IamMember() < 0 {
 				self.commitNewWork()
@@ -286,11 +305,24 @@ func (self *worker) commitNewWork() {
 		log.Error("worker.commitNewWork is too low", "number", txBlock.NumberU64())
 		return
 	}
-	if ethash.Mode(self.engine.PowMode()) != ethash.ModeLocalMock {
-		if self.candidatePool.FoundCandidate(keyBlock.Number(), string(self.pubKey)) {
-			log.Trace("Found existing candidate of head key block")
+	pubKey := common.HexString(self.pubKey)
+	height := new(big.Int).Add(txBlock.Number(), common.Big1)
+	if self.config.IsPQRetireLegacy(height) {
+		if self.pqOnlyProof == "" {
 			return
 		}
+		pubKey = self.pqOnlyProof
+	} else if self.config.IsPQKeyRegistration(height) {
+		if self.pqProof != "" {
+			pubKey = self.pqProof
+		} else if self.config.IsPQConsensus(height) {
+			return
+		}
+	}
+	candidateNumber := new(big.Int).Add(keyBlock.Number(), common.Big1)
+	if ethash.Mode(self.engine.PowMode()) != ethash.ModeLocalMock && self.candidatePool.FoundCandidate(candidateNumber, pubKey) {
+		log.Trace("Found existing candidate of head key block")
+		return
 	}
 	tstamp := tstart.Unix()
 	kstamp := int64(keyBlock.Time())
@@ -305,7 +337,7 @@ func (self *worker) commitNewWork() {
 	}
 
 	port, _ := strconv.Atoi(self.config.RnetPort)
-	candidate := types.NewCandidate(keyBlock.Hash(), nil, keyBlock.Number().Uint64()+uint64(1), txBlock.NumberU64(), nil, self.IP, common.HexString(self.pubKey), self.coinBase.String(), port)
+	candidate := types.NewCandidate(keyBlock.Hash(), nil, candidateNumber.Uint64(), txBlock.NumberU64(), nil, self.IP, pubKey, self.coinBase.String(), port)
 	committeeSize := len(self.eth.KeyBlockChain().CurrentCommittee())
 
 	if err := self.engine.PrepareCandidate(self.chain, candidate, committeeSize); err != nil {
@@ -322,11 +354,24 @@ func (self *worker) commitNewWork() {
 	}
 }
 
+func (self *worker) setPQProofs(dual, pqOnly string) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+	self.pqProof = dual
+	self.pqOnlyProof = pqOnly
+}
+
 func (self *worker) SetPubKey(pubKey ed25519.PublicKey) {
 	self.pubKey = pubKey
 }
 
 func (self *worker) SetCoinbase(eb common.Address) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+	if self.coinBase != eb {
+		self.pqProof = ""
+		self.pqOnlyProof = ""
+	}
 	self.coinBase = eb
 }
 func (self *worker) LocalMockAutoTrigNextTermPow(cand *types.Candidate) { //for debug

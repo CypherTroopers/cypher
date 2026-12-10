@@ -139,16 +139,9 @@ func (e *GenesisMismatchError) Error() string {
 }
 
 // SetupGenesisBlock writes or updates the genesis block in db.
-// The block that will be used is:
-//
-//                          genesis == nil       genesis != nil
-//                       +------------------------------------------
-//     db has no genesis |  main-net default  |  genesis
-//     db has genesis    |  from DB           |  genesis (if compatible)
-//
-// The stored chain configuration will be updated if it is compatible (i.e. does not
-// specify a fork block below the local head block). In case of a conflict, the
-// error is a *params.ConfigCompatError and the new, unwritten config is returned.
+// An empty database requires a genesis specification. For an existing chain
+// the genesis hash must match, and any change to PQ rules at or below the
+// stored head results in a *params.ConfigCompatError and no config write.
 //
 // The returned chain configuration is never nil.
 func SetupGenesisBlock(db ethdb.Database, genesis *Genesis) (*params.ChainConfig, common.Hash, error) {
@@ -181,24 +174,17 @@ func SetupGenesisBlock(db ethdb.Database, genesis *Genesis) (*params.ChainConfig
 		log.Info("SetupGenesisTxBlock", "block.Hash()", block.Hash(), "genesis.Config", genesis.Config)
 		return genesis.Config, block.Hash(), nil
 	}
-	// We have the genesis block in database(perhaps in ancient database)
-	// but the corresponding state is missing.
 	header := rawdb.ReadHeader(db, stored, 0)
-	if _, err := state.New(header.Root, state.NewDatabaseWithCache(db, 0, ""), nil); err != nil {
-		if genesis == nil {
-			genesis = DefaultGenesisBlock()
-		}
-		// Ensure the stored genesis matches with the given one.
-		hash := genesis.ToBlock(nil).Hash()
-		if hash != stored {
-			return genesis.Config, hash, &GenesisMismatchError{stored, hash}
-		}
-		block, err := genesis.Commit(db)
-		if err != nil {
-			return genesis.Config, hash, err
-		}
-		return genesis.Config, block.Hash(), nil
+	if header == nil {
+		return genesis.configOrDefault(stored), stored, errors.New("missing genesis header")
 	}
+	height := rawdb.ReadHeaderNumber(db, rawdb.ReadHeadHeaderHash(db))
+	_, stateErr := state.New(header.Root, state.NewDatabaseWithCache(db, 0, ""), nil)
+	// A running chain may have pruned the genesis trie.
+	if stateErr != nil && genesis == nil && (height == nil || *height == 0) {
+		genesis = DefaultGenesisBlock()
+	}
+
 	// Check whether the genesis block is already written.
 	if genesis != nil {
 		hash := genesis.ToBlock(nil).Hash()
@@ -206,28 +192,34 @@ func SetupGenesisBlock(db ethdb.Database, genesis *Genesis) (*params.ChainConfig
 			return genesis.Config, hash, &GenesisMismatchError{stored, hash}
 		}
 	}
-	// Get the existing chain configuration.
 	newcfg := genesis.configOrDefault(stored)
+	storedcfg := rawdb.ReadChainConfig(db, stored)
+	// Keep the config of an existing non-mainnet chain on normal startup.
+	keepStoredConfig := genesis == nil && stored != params.MainnetGenesisHash && storedcfg != nil
+	if keepStoredConfig {
+		newcfg = storedcfg
+	}
 	if err := newcfg.CheckConfigForkOrder(); err != nil {
 		return newcfg, common.Hash{}, err
 	}
-	storedcfg := rawdb.ReadChainConfig(db, stored)
-	if storedcfg == nil {
-		log.Warn("Found genesis block without chain config")
-		rawdb.WriteChainConfig(db, stored, newcfg)
-		return newcfg, stored, nil
+	var head *big.Int
+	if height != nil {
+		head = new(big.Int).SetUint64(*height)
 	}
-	// Special case: don't change the existing config of a non-mainnet chain if no new
-	// config is supplied. These chains would get AllProtocolChanges (and a compat error)
-	// if we just continued here.
-	if genesis == nil && stored != params.MainnetGenesisHash {
+	if err := storedcfg.CheckPQForkCompatibility(newcfg, head); err != nil {
+		return newcfg, stored, err
+	}
+	if keepStoredConfig {
 		return storedcfg, stored, nil
 	}
-	// Check config compatibility and write the config. Compatibility errors
-	// are returned to the caller unless we're already at block zero.
-	height := rawdb.ReadHeaderNumber(db, rawdb.ReadHeadHeaderHash(db))
-	if height == nil {
-		return newcfg, stored, fmt.Errorf("missing block number for head header hash")
+	if storedcfg == nil {
+		log.Warn("Found genesis block without chain config")
+	} else if height == nil {
+		return newcfg, stored, errors.New("missing block number for head header hash")
+	}
+	// Restore the trie without resetting the existing chain's head.
+	if stateErr != nil && genesis != nil {
+		genesis.ToBlock(db)
 	}
 	rawdb.WriteChainConfig(db, stored, newcfg)
 

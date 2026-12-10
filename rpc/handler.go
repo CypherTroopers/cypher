@@ -72,6 +72,9 @@ type callProc struct {
 }
 
 func newHandler(connCtx context.Context, conn jsonWriter, idgen func() ID, reg *serviceRegistry) *handler {
+	if _, ok := conn.(unixIPCCodec); ok {
+		connCtx = context.WithValue(connCtx, unixIPCContextKey{}, true)
+	}
 	rootCtx, cancelRoot := context.WithCancel(connCtx)
 	h := &handler{
 		reg:            reg,

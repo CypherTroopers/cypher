@@ -64,6 +64,7 @@ import (
 	"github.com/cypherium/cypher/p2p/nat"
 	"github.com/cypherium/cypher/p2p/netutil"
 	"github.com/cypherium/cypher/params"
+	rnetnetwork "github.com/cypherium/cypher/rnet/network"
 
 	//??	"github.com/cypherium/cypher/plugin"
 
@@ -631,6 +632,10 @@ var (
 		Name:  "v5disc",
 		Usage: "Enables the experimental RLPx V5 (Topic Discovery) mechanism",
 	}
+	P2PPQRequiredFlag = cli.BoolFlag{
+		Name:  "p2p.pqrequired",
+		Usage: "Require hybrid ML-KEM-768 key exchange for all RLPx peers",
+	}
 	NetrestrictFlag = cli.StringFlag{
 		Name:  "netrestrict",
 		Usage: "Restricts network communication to the given IP networks (CIDR masks)",
@@ -741,6 +746,26 @@ var (
 		Name:  "rnetport",
 		Usage: "port of listen",
 		Value: "7002",
+	}
+	RnetPQFlag = cli.BoolTFlag{
+		Name:  "rnet.pq",
+		Usage: "Enable ML-KEM-768 and X25519 encryption for rnet/KCP",
+	}
+	RnetPQRequiredFlag = cli.BoolFlag{
+		Name:  "rnet.pqrequired",
+		Usage: "Require encrypted rnet/KCP sessions",
+	}
+	RnetPQAuthFlag = cli.BoolFlag{
+		Name:  "rnet.pqauth",
+		Usage: "Require registered ML-DSA-44 identities for rnet committee traffic",
+	}
+	HotstuffStrictPrepareFlag = cli.BoolFlag{
+		Name:  "hotstuff.strictprepare",
+		Usage: "Require a committee leader signature on HotStuff Prepare messages",
+	}
+	HotstuffCheckLeaderFlag = cli.BoolFlag{
+		Name:  "hotstuff.checkleader",
+		Usage: "Require the Prepare sender to match the local HotStuff view leader",
 	}
 	EnabledTPSFlag = cli.BoolFlag{
 		Name:  "tps",
@@ -1157,6 +1182,9 @@ func SetP2PConfig(ctx *cli.Context, cfg *p2p.Config) {
 	setListenAddress(ctx, cfg)
 	setBootstrapNodes(ctx, cfg)
 	setBootstrapNodesV5(ctx, cfg)
+	if ctx.GlobalIsSet(P2PPQRequiredFlag.Name) {
+		cfg.PQRequired = ctx.GlobalBool(P2PPQRequiredFlag.Name)
+	}
 
 	lightClient := ctx.GlobalString(SyncModeFlag.Name) == "light"
 	lightServer := ctx.GlobalInt(LegacyLightServFlag.Name) != 0 || ctx.GlobalInt(LightServeFlag.Name) != 0
@@ -1526,6 +1554,7 @@ func CheckExclusive(ctx *cli.Context, args ...interface{}) {
 
 // SetEthConfig applies eth-related command line flags to the config.
 func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *eth.Config) {
+	rnetnetwork.SetPQMode(ctx.GlobalBoolT(RnetPQFlag.Name), ctx.GlobalBool(RnetPQRequiredFlag.Name), ctx.GlobalBool(RnetPQAuthFlag.Name))
 	// Avoid conflicting network flags
 	CheckExclusive(ctx, DeveloperFlag, LegacyTestnetFlag, RopstenFlag, RinkebyFlag, GoerliFlag, YoloV1Flag)
 	CheckExclusive(ctx, LegacyLightServFlag, LightServeFlag, SyncModeFlag, "light")

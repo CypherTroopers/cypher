@@ -298,11 +298,10 @@ func NewSeed(s [32]byte) *Seed {
 	return seed
 }
 func (s *Seed) Read(buf []byte) (int, error) {
-	n := len(buf)
-	for i := 0; i < n; i++ {
-		buf[i] = s.data[i]
+	if len(buf) > len(s.data) {
+		return 0, errors.New("seed: request exceeds 32 bytes")
 	}
-	return n, nil
+	return copy(buf, s.data), nil
 }
 
 func EDDSAToBLS(pri []byte) (pubByte []byte, priByte []byte, err error) {

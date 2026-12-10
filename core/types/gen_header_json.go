@@ -33,6 +33,8 @@ func (h Header) MarshalJSON() ([]byte, error) {
 		Nonce       BlockNonce     `json:"nonce"`
 		BlockType   uint8          `json:"blockType"      gencodec:"required"`
 		KeyHash     common.Hash    `json:"keyHash"       gencodec:"required"`
+		KeyInfo     hexutil.Bytes  `json:"keyInfo"`
+		SignInfo    SignInfo       `json:"signInfo"`
 		Hash        common.Hash    `json:"hash"`
 	}
 	var enc Header
@@ -53,6 +55,8 @@ func (h Header) MarshalJSON() ([]byte, error) {
 	enc.Nonce = h.Nonce
 	enc.BlockType = h.BlockType
 	enc.KeyHash = h.KeyHash
+	enc.KeyInfo = h.KeyInfo
+	enc.SignInfo = h.SignInfo
 	enc.Hash = h.Hash()
 	return json.Marshal(&enc)
 }
@@ -77,6 +81,8 @@ func (h *Header) UnmarshalJSON(input []byte) error {
 		Nonce       *BlockNonce     `json:"nonce"`
 		BlockType   uint8           `json:"blockType"      gencodec:"required"`
 		KeyHash     *common.Hash    `json:"keyHash"       gencodec:"required"`
+		KeyInfo     *hexutil.Bytes  `json:"keyInfo"`
+		SignInfo    *SignInfo       `json:"signInfo"`
 	}
 	var dec Header
 	if err := json.Unmarshal(input, &dec); err != nil {
@@ -143,6 +149,12 @@ func (h *Header) UnmarshalJSON(input []byte) error {
 	h.BlockType = dec.BlockType
 	if dec.KeyHash != nil {
 		h.KeyHash = *dec.KeyHash
+	}
+	if dec.KeyInfo != nil {
+		h.KeyInfo = *dec.KeyInfo
+	}
+	if dec.SignInfo != nil {
+		h.SignInfo = *dec.SignInfo
 	}
 
 	return nil

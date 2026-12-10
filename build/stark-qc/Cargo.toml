@@ -1,0 +1,20 @@
+[package]
+name = "cypher-stark-qc-worker"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "../stark-qc-worker.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+leanvm = { path = "leanvm/crates/leanvm_core" }
+leanvm_guest = { path = "leanvm/sdk" }
+bench = { path = "leanvm/crates/bench" }
+parallel = { path = "leanvm/crates/parallel" }
+sha2 = "0.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

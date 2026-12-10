@@ -19,6 +19,7 @@ package crypto
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"encoding/hex"
 	"io/ioutil"
 	"math/big"
@@ -28,10 +29,47 @@ import (
 
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/hexutil"
+	"github.com/cypherium/cypher/crypto/bls"
 )
 
 var testAddrHex = "970e8128ab834e8eac17ab8e3812f010678cf791"
 var testPrivHex = "289c2857d4598e37fb9647507e47a309d6133539bf21a8b9cb6df88fd5232032"
+
+func TestSeedReadBounds(t *testing.T) {
+	var input [32]byte
+	for i := range input {
+		input[i] = byte(i)
+	}
+	seed := NewSeed(input)
+	buf := make([]byte, len(input))
+	if n, err := seed.Read(buf); err != nil || n != len(input) || !bytes.Equal(buf, input[:]) {
+		t.Fatalf("32-byte read = %x, %d, %v", buf, n, err)
+	}
+	tooLong := bytes.Repeat([]byte{0xff}, len(input)+1)
+	before := bytes.Clone(tooLong)
+	if n, err := seed.Read(tooLong); err == nil || n != 0 || !bytes.Equal(tooLong, before) {
+		t.Fatalf("oversized read modified its destination or did not fail: n=%d err=%v", n, err)
+	}
+}
+
+func TestEDDSAToBLSDeterministic(t *testing.T) {
+	if err := bls.Init(bls.CurveFp254BNb); err != nil {
+		t.Fatal(err)
+	}
+	input := make([]byte, ed25519.SeedSize)
+	for i := range input {
+		input[i] = byte(i)
+	}
+	pub, _, err := EDDSAToBLS(ed25519.NewKeyFromSeed(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Recorded from the existing derivation before changing Seed.Read.
+	const want = "86d9e98f66a4f8be5e33df921f9b4dde7d54a63d04303881aa8bfef3edbde006136dbe18ae289ca2709c4ad7ee76f2a2b7789ee94dc8e29e49c324038e349912"
+	if got := hex.EncodeToString(pub); got != want {
+		t.Fatalf("BLS public key = %s, want %s", got, want)
+	}
+}
 
 // These tests are sanity checks.
 // They should ensure that we don't e.g. use Sha3-224 instead of Sha3-256

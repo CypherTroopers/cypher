@@ -56,6 +56,14 @@ type fetchRequest struct {
 	From    uint64          // [eth/62] Requested chain element index (used for skeleton fills only)
 	Headers []*types.Header // [eth/62] Requested headers, sorted by request order
 	Time    time.Time       // Time when the request was made
+
+	headerTask headerTask
+}
+
+// headerTask downloads a skeleton section backwards from its last known hash.
+type headerTask struct {
+	end       common.Hash
+	remaining int
 }
 
 // fetchResult is a struct collecting partial results from data fetchers until
@@ -113,7 +121,7 @@ type queue struct {
 
 	// Headers are "special", they download in batches, supported by a skeleton chain
 	headerHead      common.Hash                    // [eth/62] Hash of the last queued header to verify order
-	headerTaskPool  map[uint64]*types.Header       // [eth/62] Pending header retrieval tasks, mapping starting indexes to skeleton headers
+	headerTaskPool  map[uint64]headerTask          // [eth/62] Pending sections by starting block number
 	headerTaskQueue *prque.Prque                   // [eth/62] Priority queue of the skeleton indexes to fetch the filling headers for
 	headerPeerMiss  map[string]map[uint64]struct{} // [eth/62] Set of per-peer header batches known to be unavailable
 	headerPendPool  map[string]*fetchRequest       // [eth/62] Currently pending header retrieval operations
@@ -259,7 +267,7 @@ func (q *queue) ScheduleSkeleton(from uint64, skeleton []*types.Header) {
 		panic("skeleton assembly already in progress")
 	}
 	// Schedule all the header retrieval tasks for the skeleton assembly
-	q.headerTaskPool = make(map[uint64]*types.Header)
+	q.headerTaskPool = make(map[uint64]headerTask)
 	q.headerTaskQueue = prque.New(nil)
 	q.headerPeerMiss = make(map[string]map[uint64]struct{}) // Reset availability to correct invalid chains
 	q.headerResults = make([]*types.Header, len(skeleton)*MaxHeaderFetch)
@@ -270,7 +278,7 @@ func (q *queue) ScheduleSkeleton(from uint64, skeleton []*types.Header) {
 	for i, header := range skeleton {
 		index := from + uint64(i*MaxHeaderFetch)
 
-		q.headerTaskPool[index] = header
+		q.headerTaskPool[index] = headerTask{end: header.Hash(), remaining: MaxHeaderFetch}
 		q.headerTaskQueue.Push(index, -int64(index))
 	}
 }
@@ -438,9 +446,10 @@ func (q *queue) ReserveHeaders(p *peerConnection, count int) *fetchRequest {
 		return nil
 	}
 	request := &fetchRequest{
-		Peer: p,
-		From: send,
-		Time: time.Now(),
+		Peer:       p,
+		From:       send,
+		Time:       time.Now(),
+		headerTask: q.headerTaskPool[send],
 	}
 	q.headerPendPool[p.id] = request
 	return request
@@ -475,9 +484,10 @@ func (q *queue) ReserveReceipts(p *peerConnection, count int) (*fetchRequest, bo
 // to access the queue, so they already need a lock anyway.
 //
 // Returns:
-//   item     - the fetchRequest
-//   progress - whether any progress was made
-//   throttle - if the caller should throttle for a while
+//
+//	item     - the fetchRequest
+//	progress - whether any progress was made
+//	throttle - if the caller should throttle for a while
 func (q *queue) reserveHeaders(p *peerConnection, count int, taskPool map[common.Hash]*types.Header, taskQueue *prque.Prque,
 	pendPool map[string]*fetchRequest, kind uint) (*fetchRequest, bool, bool) {
 	// Short circuit if the pool has been depleted, or if the peer's already
@@ -677,9 +687,8 @@ func (q *queue) expire(timeout time.Duration, pendPool map[string]*fetchRequest,
 	return expiries
 }
 
-// DeliverHeaders injects a header retrieval response into the header results
-// cache. This method either accepts all headers it received, or none of them
-// if they do not map correctly to the skeleton.
+// DeliverHeaders verifies a descending batch against the last known hash of its
+// skeleton section. A short response can be continued from the verified parent.
 //
 // If the headers are accepted, the method makes an attempt to deliver the set
 // of ready headers to the processor to keep the pipeline full. However it will
@@ -696,32 +705,17 @@ func (q *queue) DeliverHeaders(id string, headers []*types.Header, headerProcCh 
 	headerReqTimer.UpdateSince(request.Time)
 	delete(q.headerPendPool, id)
 
-	// Ensure headers can be mapped onto the skeleton chain
-	target := q.headerTaskPool[request.From].Hash()
-
-	accepted := len(headers) == MaxHeaderFetch
+	task := request.headerTask
+	accepted := len(headers) > 0 && len(headers) <= task.remaining
+	parent := task.end
 	if accepted {
-		if headers[0].Number.Uint64() != request.From {
-			log.Trace("First header broke chain ordering", "peer", id, "number", headers[0].Number, "hash", headers[0].Hash(), request.From)
-			accepted = false
-		} else if headers[len(headers)-1].Hash() != target {
-			log.Trace("Last header broke skeleton structure ", "peer", id, "number", headers[len(headers)-1].Number, "hash", headers[len(headers)-1].Hash(), "expected", target)
-			accepted = false
-		}
-	}
-	if accepted {
-		for i, header := range headers[1:] {
-			hash := header.Hash()
-			if want := request.From + 1 + uint64(i); header.Number.Uint64() != want {
-				log.Warn("Header broke chain ordering", "peer", id, "number", header.Number, "hash", hash, "expected", want)
+		for i, header := range headers {
+			want := request.From + uint64(task.remaining-1-i)
+			if header == nil || header.Number == nil || !header.Number.IsUint64() || header.Number.Uint64() != want || header.Hash() != parent {
 				accepted = false
 				break
 			}
-			if headers[i].Hash() != header.ParentHash {
-				log.Warn("Header broke chain ancestry", "peer", id, "number", header.Number, "hash", hash)
-				accepted = false
-				break
-			}
+			parent = header.ParentHash
 		}
 	}
 	// If the batch of headers wasn't accepted, mark as unavailable
@@ -738,8 +732,23 @@ func (q *queue) DeliverHeaders(id string, headers []*types.Header, headerProcCh 
 		q.headerTaskQueue.Push(request.From, -int64(request.From))
 		return 0, errors.New("delivery not accepted")
 	}
-	// Clean up a successful fetch and try to deliver any sub-results
-	copy(q.headerResults[request.From-q.headerOffset:], headers)
+	// Store each verified batch in ascending order. The section can only be
+	// forwarded after its first header arrives.
+	end := int(request.From-q.headerOffset) + task.remaining - 1
+	for i, header := range headers {
+		q.headerResults[end-i] = header
+	}
+	task.remaining -= len(headers)
+	if task.remaining > 0 {
+		task.end = parent
+		q.headerTaskPool[request.From] = task
+		q.headerTaskQueue.Push(request.From, -int64(request.From))
+		// Peers that missed the previous hash may have the new one.
+		for _, misses := range q.headerPeerMiss {
+			delete(misses, request.From)
+		}
+		return len(headers), nil
+	}
 	delete(q.headerTaskPool, request.From)
 
 	ready := 0

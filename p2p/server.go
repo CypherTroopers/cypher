@@ -20,6 +20,7 @@ package p2p
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -92,6 +93,18 @@ type Config struct {
 	// DiscoveryV5 specifies whether the new topic-discovery based V5 discovery
 	// protocol should be started or not.
 	DiscoveryV5 bool `toml:",omitempty"`
+
+	// PQRequired rejects RLPx peers that don't negotiate hybrid ML-KEM-768.
+	PQRequired bool `toml:",omitempty"`
+
+	// PQTransport prepares ML-DSA identities and hybrid TLS. AllowLegacy keeps
+	// both identities available while a chain upgrade is being rolled out.
+	PQTransport *PQTransportConfig `toml:"-"`
+
+	// These immutable callbacks read the canonical chain policy. Preparing a
+	// future fork must not require PQ peers before the scheduled height.
+	PQTransportRequired     func() bool `toml:"-"`
+	LegacyDiscoveryDisabled func() bool `toml:"-"`
 
 	// Name sets the node name of this server.
 	// Use common.MakeName to create a name that follows existing conventions.
@@ -174,6 +187,12 @@ type Server struct {
 
 	listener     net.Listener
 	ourHandshake *protoHandshake
+	pqHandshake  *protoHandshake
+	pqTLS        *tls.Config
+	pqSelf       *enode.Node
+	pqID         enode.ID
+	legacyID     enode.ID
+	pqDiscovery  *pqPeerDiscovery
 	loopWG       sync.WaitGroup // loop, listenLoop
 	peerFeed     event.Feed
 	log          log.Logger
@@ -221,11 +240,39 @@ const (
 type conn struct {
 	fd net.Conn
 	transport
-	node  *enode.Node
-	flags connFlag
-	cont  chan error // The run loop uses cont to signal errors to SetupConn.
-	caps  []Cap      // valid after the protocol handshake
-	name  string     // valid after the protocol handshake
+	node        *enode.Node
+	flags       connFlag
+	cont        chan error // The run loop uses cont to signal errors to SetupConn.
+	caps        []Cap      // valid after the protocol handshake
+	name        string     // valid after the protocol handshake
+	pqIdentity  bool       // set only after an authenticated ML-DSA TLS handshake
+	policyCheck func() error
+}
+
+// ReadMsg and WriteMsg also enforce policy on sessions established before a
+// fork. The second read check covers a read blocked across the fork boundary.
+func (c *conn) ReadMsg() (Msg, error) {
+	if c.policyCheck != nil {
+		if err := c.policyCheck(); err != nil {
+			return Msg{}, err
+		}
+	}
+	msg, err := c.transport.ReadMsg()
+	if err == nil && c.policyCheck != nil {
+		if err = c.policyCheck(); err != nil {
+			return Msg{}, err
+		}
+	}
+	return msg, err
+}
+
+func (c *conn) WriteMsg(msg Msg) error {
+	if c.policyCheck != nil {
+		if err := c.policyCheck(); err != nil {
+			return err
+		}
+	}
+	return c.transport.WriteMsg(msg)
 }
 
 type transport interface {
@@ -379,12 +426,27 @@ func (srv *Server) SubscribeEvents(ch chan *PeerEvent) event.Subscription {
 func (srv *Server) Self() *enode.Node {
 	srv.lock.Lock()
 	ln := srv.localnode
+	pq := srv.pqSelf
 	srv.lock.Unlock()
 
+	if pq != nil && (ln == nil || srv.pqTransportRequired()) {
+		return pq
+	}
 	if ln == nil {
+		if srv.PrivateKey == nil {
+			return enode.NewPQEndpoint(enode.ID{}, nil, 0)
+		}
 		return enode.NewV4(&srv.PrivateKey.PublicKey, net.ParseIP("0.0.0.0"), 0, 0)
 	}
 	return ln.Node()
+}
+
+// PQSelf returns the prepared PQ endpoint without replacing the legacy Self
+// identity during the transition. Endpoint records are immutable snapshots.
+func (srv *Server) PQSelf() *enode.Node {
+	srv.lock.Lock()
+	defer srv.lock.Unlock()
+	return srv.pqSelf
 }
 
 // Stop terminates the server and all active peer connections.
@@ -408,22 +470,28 @@ func (srv *Server) Stop() {
 // sharedUDPConn implements a shared connection. Write sends messages to the underlying connection while read returns
 // messages that were found unprocessable and sent to the unhandled channel by the primary listener.
 type sharedUDPConn struct {
-	*net.UDPConn
+	discover.UDPConn
 	unhandled chan discover.ReadPacket
+	allowed   func() bool
 }
 
 // ReadFromUDP implements discv5.conn
 func (s *sharedUDPConn) ReadFromUDP(b []byte) (n int, addr *net.UDPAddr, err error) {
-	packet, ok := <-s.unhandled
-	if !ok {
-		return 0, nil, errors.New("connection was closed")
+	for {
+		packet, ok := <-s.unhandled
+		if !ok {
+			return 0, nil, errors.New("connection was closed")
+		}
+		if s.allowed != nil && !s.allowed() {
+			continue
+		}
+		l := len(packet.Data)
+		if l > len(b) {
+			l = len(b)
+		}
+		copy(b[:l], packet.Data[:l])
+		return l, packet.Addr, nil
 	}
-	l := len(packet.Data)
-	if l > len(b) {
-		l = len(b)
-	}
-	copy(b[:l], packet.Data[:l])
-	return l, packet.Addr, nil
 }
 
 // Close implements discv5.conn
@@ -452,11 +520,15 @@ func (srv *Server) Start() (err error) {
 	}
 
 	// static fields
-	if srv.PrivateKey == nil {
+	if srv.PrivateKey == nil && srv.PQTransport == nil {
 		return errors.New("Server.PrivateKey must be set to a non-nil key")
 	}
+	if srv.PQTransport != nil && srv.PQTransport.AllowLegacy && srv.PrivateKey == nil {
+		return errors.New("mixed PQ transport requires a legacy private key")
+	}
 	if srv.newTransport == nil {
-		srv.newTransport = newRLPX
+		pqRequired := srv.PQRequired
+		srv.newTransport = func(fd net.Conn) transport { return newRLPX(fd, pqRequired) }
 	}
 	if srv.listenFunc == nil {
 		srv.listenFunc = net.Listen
@@ -489,57 +561,107 @@ func (srv *Server) Start() (err error) {
 }
 
 func (srv *Server) setupLocalNode() error {
-	// Create the devp2p handshake.
-	pubkey := crypto.FromECDSAPub(&srv.PrivateKey.PublicKey)
-	srv.ourHandshake = &protoHandshake{Version: baseProtocolVersion, Name: srv.Name, ID: pubkey[1:]}
+	// Both handshakes advertise the same capabilities, but each carries the
+	// identity proved by its own encryption handshake.
+	srv.ourHandshake = &protoHandshake{Version: baseProtocolVersion, Name: srv.Name}
+	if srv.hasLegacyTransport() {
+		srv.ourHandshake.ID = crypto.FromECDSAPub(&srv.PrivateKey.PublicKey)[1:]
+		srv.legacyID = enode.PubkeyToIDV4(&srv.PrivateKey.PublicKey)
+	}
+	if srv.PQTransport != nil {
+		var err error
+		srv.pqTLS, err = srv.PQTransport.tlsConfig()
+		if err != nil {
+			return err
+		}
+		srv.pqID = PQNodeID(srv.PQTransport.Key.PublicKey())
+		srv.pqHandshake = &protoHandshake{Version: baseProtocolVersion, Name: srv.Name, ID: srv.pqID[:]}
+		ip := net.IPv4(127, 0, 0, 1)
+		if host, _, err := net.SplitHostPort(srv.ListenAddr); err == nil {
+			if listenIP := net.ParseIP(host); listenIP != nil && !listenIP.IsUnspecified() {
+				ip = listenIP
+			}
+		}
+		srv.pqSelf = enode.NewPQEndpoint(srv.pqID, ip, 0)
+		if !srv.NoDiscovery {
+			srv.pqDiscovery = newPQPeerDiscovery(srv)
+			srv.Protocols = append(srv.Protocols, srv.pqDiscovery.protocol())
+		}
+	}
 	for _, p := range srv.Protocols {
 		srv.ourHandshake.Caps = append(srv.ourHandshake.Caps, p.cap())
 	}
 	sort.Sort(capsByNameAndVersion(srv.ourHandshake.Caps))
+	if srv.pqHandshake != nil {
+		srv.pqHandshake.Caps = srv.ourHandshake.Caps
+		if !srv.hasLegacyTransport() {
+			srv.ourHandshake = srv.pqHandshake
+		}
+	}
 
-	// Create the local node.
 	db, err := enode.OpenDB(srv.Config.NodeDatabase)
 	if err != nil {
 		return err
 	}
 	srv.nodedb = db
-	srv.localnode = enode.NewLocalNode(db, srv.PrivateKey)
-	srv.localnode.SetFallbackIP(net.IP{127, 0, 0, 1})
-	// TODO: check conflicts
-	for _, p := range srv.Protocols {
-		for _, e := range p.Attributes {
-			srv.localnode.Set(e)
+	if srv.hasLegacyTransport() {
+		srv.localnode = enode.NewLocalNode(db, srv.PrivateKey)
+		srv.localnode.SetFallbackIP(net.IP{127, 0, 0, 1})
+		for _, p := range srv.Protocols {
+			for _, e := range p.Attributes {
+				srv.localnode.Set(e)
+			}
 		}
 	}
+	// Use the same NAT discovery for both endpoint identities. Preparing TLS
+	// must not skip automatic external-address detection.
 	switch srv.NAT.(type) {
 	case nil:
-		// No NAT interface, do nothing.
 	case nat.ExtIP:
-		// ExtIP doesn't block, set the IP right away.
 		ip, _ := srv.NAT.ExternalIP()
-		srv.localnode.SetStaticIP(ip)
+		srv.setAdvertisedIPLocked(ip)
 	default:
-		// Ask the router about the IP. This takes a while and blocks startup,
-		// do it in the background.
 		srv.loopWG.Add(1)
 		go func() {
 			defer srv.loopWG.Done()
 			if ip, err := srv.NAT.ExternalIP(); err == nil {
-				srv.localnode.SetStaticIP(ip)
+				srv.lock.Lock()
+				srv.setAdvertisedIPLocked(ip)
+				srv.lock.Unlock()
 			}
 		}()
 	}
 	return nil
 }
 
+// setAdvertisedIPLocked is called with srv.lock held.
+func (srv *Server) setAdvertisedIPLocked(ip net.IP) {
+	if ip == nil || ip.IsUnspecified() {
+		return
+	}
+	if srv.localnode != nil {
+		srv.localnode.SetStaticIP(ip)
+	}
+	if srv.pqSelf != nil {
+		srv.pqSelf = enode.NewPQEndpoint(srv.pqID, ip, srv.pqSelf.TCP())
+	}
+}
+
 func (srv *Server) setupDiscovery() error {
 	srv.discmix = enode.NewFairMix(discmixTimeout)
+	if srv.pqDiscovery != nil {
+		srv.pqDiscovery.loadEndpoints()
+		srv.discmix.AddSource(srv.pqDiscovery)
+	}
+	if !srv.hasLegacyTransport() {
+		return nil
+	}
 
 	// Add protocol-specific discovery sources.
 	added := make(map[string]bool)
 	for _, proto := range srv.Protocols {
 		if proto.DialCandidates != nil && !added[proto.Name] {
-			srv.discmix.AddSource(proto.DialCandidates)
+			srv.discmix.AddSource(newPolicyIterator(proto.DialCandidates, srv.legacyDiscoveryAllowed))
 			added[proto.Name] = true
 		}
 	}
@@ -553,10 +675,11 @@ func (srv *Server) setupDiscovery() error {
 	if err != nil {
 		return err
 	}
-	conn, err := net.ListenUDP("udp", addr)
+	rawconn, err := net.ListenUDP("udp", addr)
 	if err != nil {
 		return err
 	}
+	conn := &policyUDPConn{UDPConn: rawconn, allowed: srv.legacyDiscoveryAllowed}
 	realaddr := conn.LocalAddr().(*net.UDPAddr)
 	srv.log.Debug("UDP listener up", "addr", realaddr)
 	if srv.NAT != nil {
@@ -576,12 +699,18 @@ func (srv *Server) setupDiscovery() error {
 	if !srv.NoDiscovery {
 		if srv.DiscoveryV5 {
 			unhandled = make(chan discover.ReadPacket, 100)
-			sconn = &sharedUDPConn{conn, unhandled}
+			sconn = &sharedUDPConn{UDPConn: conn, unhandled: unhandled, allowed: srv.legacyDiscoveryAllowed}
+		}
+		var legacyBootnodes []*enode.Node
+		for _, node := range srv.BootstrapNodes {
+			if !node.IsPQEndpoint() {
+				legacyBootnodes = append(legacyBootnodes, node)
+			}
 		}
 		cfg := discover.Config{
 			PrivateKey:  srv.PrivateKey,
 			NetRestrict: srv.NetRestrict,
-			Bootnodes:   srv.BootstrapNodes,
+			Bootnodes:   legacyBootnodes,
 			Unhandled:   unhandled,
 			Log:         srv.log,
 		}
@@ -590,7 +719,7 @@ func (srv *Server) setupDiscovery() error {
 			return err
 		}
 		srv.ntab = ntab
-		srv.discmix.AddSource(ntab.RandomNodes())
+		srv.discmix.AddSource(newPolicyIterator(ntab.RandomNodes(), srv.legacyDiscoveryAllowed))
 	}
 
 	// Discovery V5
@@ -615,13 +744,14 @@ func (srv *Server) setupDiscovery() error {
 
 func (srv *Server) setupDialScheduler() {
 	config := dialConfig{
-		self:           srv.localnode.ID(),
+		self:           srv.localID(),
 		maxDialPeers:   srv.maxDialedConns(),
 		maxActiveDials: srv.MaxPendingPeers,
 		log:            srv.Logger,
 		netRestrict:    srv.NetRestrict,
 		dialer:         srv.Dialer,
 		clock:          srv.clock,
+		checkNode:      srv.checkDialEndpoint,
 	}
 	if srv.ntab != nil {
 		config.resolver = srv.ntab
@@ -631,8 +761,24 @@ func (srv *Server) setupDialScheduler() {
 	}
 	srv.dialsched = newDialScheduler(config, srv.discmix, srv.SetupConn)
 	for _, n := range srv.StaticNodes {
-		srv.dialsched.addStatic(n)
+		if srv.SupportsEndpoint(n) {
+			srv.dialsched.addStatic(n)
+		}
 	}
+	if srv.pqDiscovery != nil {
+		for _, n := range srv.BootstrapNodes {
+			if n.IsPQEndpoint() {
+				srv.dialsched.addStatic(n)
+			}
+		}
+	}
+}
+
+func (srv *Server) localID() enode.ID {
+	if !srv.hasLegacyTransport() {
+		return srv.pqID
+	}
+	return srv.legacyID
 }
 
 func (srv *Server) maxInboundConns() int {
@@ -665,7 +811,12 @@ func (srv *Server) setupListening() error {
 
 	// Update the local node record and map the TCP listening port if NAT is configured.
 	if tcp, ok := listener.Addr().(*net.TCPAddr); ok {
-		srv.localnode.Set(enr.TCP(tcp.Port))
+		if srv.pqSelf != nil {
+			srv.pqSelf = enode.NewPQEndpoint(srv.pqSelf.ID(), srv.pqSelf.IP(), tcp.Port)
+		}
+		if srv.localnode != nil {
+			srv.localnode.Set(enr.TCP(tcp.Port))
+		}
 		if !tcp.IP.IsLoopback() && srv.NAT != nil {
 			srv.loopWG.Add(1)
 			go func() {
@@ -691,9 +842,11 @@ func (srv *Server) doPeerOp(fn peerOpFunc) {
 
 // run is the main loop of the server.
 func (srv *Server) run() {
-	srv.log.Info("Started P2P networking", "self", srv.localnode.Node().URLv4())
 	defer srv.loopWG.Done()
-	defer srv.nodedb.Close()
+	srv.log.Info("Started P2P networking", "self", srv.Self().URLv4())
+	if srv.nodedb != nil {
+		defer srv.nodedb.Close()
+	}
 	defer srv.discmix.Close()
 	defer srv.dialsched.stop()
 
@@ -756,6 +909,7 @@ running:
 				// The handshakes are done and it passed all checks.
 				p := srv.launchPeer(c)
 				peers[c.node.ID()] = p
+				countRLPXPeer(c.transport, 1)
 				//srv.log.Debug("Adding p2p peer", "peercount", len(peers), "id", p.ID(), "conn", c.flags, "addr", p.RemoteAddr(), "name", truncateName(c.name))
 				srv.dialsched.peerAdded(c)
 				if p.Inbound() {
@@ -768,6 +922,7 @@ running:
 			// A peer disconnected.
 			//d := common.PrettyDuration(mclock.Now() - pd.created)
 			delete(peers, pd.ID())
+			countRLPXPeer(pd.rw.transport, -1)
 			//srv.log.Debug("Removing p2p peer", "peercount", len(peers), "id", pd.ID(), "duration", d, "req", pd.requested, "err", pd.err)
 			srv.dialsched.peerRemoved(pd.rw)
 			if pd.Inbound() {
@@ -796,10 +951,14 @@ running:
 		p := <-srv.delpeer
 		p.log.Trace("<-delpeer (spindown)")
 		delete(peers, p.ID())
+		countRLPXPeer(p.rw.transport, -1)
 	}
 }
 
 func (srv *Server) postHandshakeChecks(peers map[enode.ID]*Peer, inboundCount int, c *conn) error {
+	if err := srv.transportPolicyError(c); err != nil {
+		return err
+	}
 	switch {
 	case !c.is(trustedConn) && len(peers) >= srv.MaxPeers:
 		return DiscTooManyPeers
@@ -807,7 +966,7 @@ func (srv *Server) postHandshakeChecks(peers map[enode.ID]*Peer, inboundCount in
 		return DiscTooManyPeers
 	case peers[c.node.ID()] != nil:
 		return DiscAlreadyConnected
-	case c.node.ID() == srv.localnode.ID():
+	case srv.isSelfID(c.node.ID()):
 		return DiscSelf
 	default:
 		return nil
@@ -930,6 +1089,43 @@ func (srv *Server) setupConn(c *conn, flags connFlag, dialDest *enode.Node) erro
 		return errServerStopped
 	}
 
+	pq, err := srv.selectPQTransport(c, dialDest)
+	if err != nil {
+		return err
+	}
+	c.policyCheck = func() error { return srv.transportPolicyError(c) }
+	if pq {
+		if err := srv.authenticatePQPeer(c, dialDest); err != nil {
+			return err
+		}
+	} else if err := srv.authenticateLegacyPeer(c, dialDest); err != nil {
+		return err
+	}
+	return srv.negotiatePeer(c)
+}
+
+func (srv *Server) authenticatePQPeer(c *conn, dialDest *enode.Node) error {
+	con, ok := c.transport.(*rlpx)
+	if !ok || (dialDest != nil && !dialDest.IsPQEndpoint()) {
+		return errors.New("PQ transport requires a pinned PQ node endpoint")
+	}
+	id, err := con.doPQEncHandshake(srv.pqTLS, dialDest)
+	if err != nil {
+		return err
+	}
+	c.pqIdentity = true
+	c.node = dialDest
+	if c.node == nil {
+		if tcp, ok := c.fd.RemoteAddr().(*net.TCPAddr); ok {
+			c.node = enode.NewPQEndpoint(id, tcp.IP, 0)
+		} else {
+			c.node = enode.NewPQEndpoint(id, nil, 0)
+		}
+	}
+	return nil
+}
+
+func (srv *Server) authenticateLegacyPeer(c *conn, dialDest *enode.Node) error {
 	// If dialing, figure out the remote public key.
 	var dialPubkey *ecdsa.PublicKey
 	if dialDest != nil {
@@ -956,20 +1152,38 @@ func (srv *Server) setupConn(c *conn, flags connFlag, dialDest *enode.Node) erro
 	} else {
 		c.node = nodeFromConn(remotePubkey, c.fd)
 	}
+	return nil
+}
+
+func (srv *Server) negotiatePeer(c *conn) error {
 	clog := srv.log.New("id", c.node.ID(), "addr", c.fd.RemoteAddr(), "conn", c.flags)
-	err = srv.checkpoint(c, srv.checkpointPostHandshake)
+	err := srv.checkpoint(c, srv.checkpointPostHandshake)
 	if err != nil {
 		clog.Trace("Rejected peer", "err", err)
 		return err
 	}
 
 	// Run the capability negotiation handshake.
-	phs, err := c.doProtoHandshake(srv.ourHandshake)
+	ourHandshake := srv.ourHandshake
+	if c.pqIdentity {
+		ourHandshake = srv.pqHandshake
+	}
+	phs, err := c.doProtoHandshake(ourHandshake)
 	if err != nil {
+		if _, ok := c.transport.(*rlpx); ok {
+			rlpxFailedHello.Inc(1)
+		}
 		clog.Trace("Failed p2p handshake", "err", err)
 		return err
 	}
-	if id := c.node.ID(); !bytes.Equal(crypto.Keccak256(phs.ID), id[:]) {
+	helloID := phs.ID
+	if !c.node.IsPQEndpoint() {
+		helloID = crypto.Keccak256(helloID)
+	}
+	if id := c.node.ID(); !bytes.Equal(helloID, id[:]) {
+		if _, ok := c.transport.(*rlpx); ok {
+			rlpxFailedHello.Inc(1)
+		}
 		clog.Trace("Wrong devp2p handshake identity", "phsid", hex.EncodeToString(phs.ID))
 		return DiscUnexpectedIdentity
 	}
@@ -1084,7 +1298,9 @@ func (srv *Server) NodeInfo() *NodeInfo {
 	}
 	info.Ports.Discovery = node.UDP()
 	info.Ports.Listener = node.TCP()
-	info.ENR = node.String()
+	if !node.IsPQEndpoint() {
+		info.ENR = node.String()
+	}
 
 	// Gather all the running protocol infos (only once per protocol type)
 	for _, proto := range srv.Protocols {

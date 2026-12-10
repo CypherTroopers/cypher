@@ -24,6 +24,16 @@ import (
 	"github.com/cypherium/cypher/p2p/netutil"
 )
 
+type unixIPCCodec struct{ ServerCodec }
+
+type unixIPCContextKey struct{}
+
+// IsUnixIPC reports whether the server received the request over a Unix socket.
+func IsUnixIPC(ctx context.Context) bool {
+	local, _ := ctx.Value(unixIPCContextKey{}).(bool)
+	return local
+}
+
 // ServeListener accepts connections on l, serving JSON-RPC on them.
 func (s *Server) ServeListener(l net.Listener) error {
 	for {
@@ -35,7 +45,11 @@ func (s *Server) ServeListener(l net.Listener) error {
 			return err
 		}
 		log.Trace("Accepted RPC connection", "conn", conn.RemoteAddr())
-		go s.ServeCodec(NewCodec(conn), 0)
+		codec := NewCodec(conn)
+		if _, ok := conn.(*net.UnixConn); ok {
+			codec = unixIPCCodec{codec}
+		}
+		go s.ServeCodec(codec, 0)
 	}
 }
 

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/cypherium/cypher/internal/cmdtest"
+	"github.com/cypherium/cypher/reconfig/hotstuff"
 	"github.com/cypherium/cypher/rpc"
 	"github.com/docker/docker/pkg/reexec"
 )
@@ -57,11 +58,26 @@ func init() {
 }
 
 func TestMain(m *testing.M) {
+	dispatchEmbeddedSTARKQCWorker()
 	// check if we have been reexec'd
 	if reexec.Init() {
 		return
 	}
 	os.Exit(m.Run())
+}
+
+func TestEmbeddedSTARKQCWorker(t *testing.T) {
+	if runEmbeddedSTARKQCWorker == nil {
+		t.Skip("requires the linked STARK worker (starkqc build tag)")
+	}
+	t.Setenv("CPH_STARK_QC_WORKER", "/nonexistent/standalone-stark-worker")
+	backend, err := hotstuff.OpenConfiguredSTARKQCWorker()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backend.Prove == nil || backend.Verify == nil {
+		t.Fatal("embedded worker did not load")
+	}
 }
 
 // spawns cypher with the given command line args. If the args don't set --datadir, the

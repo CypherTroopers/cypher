@@ -31,10 +31,18 @@ import (
 	"github.com/cypherium/cypher/accounts"
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/crypto"
+	"github.com/cypherium/cypher/crypto/bls"
 	"github.com/cypherium/cypher/event"
 )
 
 var testSigData = make([]byte, 32)
+
+func TestMain(m *testing.M) {
+	if err := bls.Init(bls.CurveFp254BNb); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
 
 func TestKeyStore(t *testing.T) {
 	dir, ks := tmpKeyStore(t, true)

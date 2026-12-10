@@ -244,7 +244,8 @@ type TxPool struct {
 	signer      types.Signer
 	mu          sync.RWMutex
 
-	istanbul bool // Fork indicator whether we are in the istanbul stage.
+	istanbul     bool                    // Fork indicator whether we are in the istanbul stage.
+	pendingBlock atomic.Pointer[big.Int] // Immutable next block number.
 
 	currentState  *state.StateDB // Current state in the blockchain head
 	pendingNonces *txNoncer      // Pending state tracking virtual nonces
@@ -539,12 +540,12 @@ func (pool *TxPool) local() map[common.Address]types.Transactions {
 // validateTx checks whether a transaction is valid according to the consensus
 // rules and adheres to some heuristic limits of the local node (price and size).
 func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
-	sizeLimit := pool.chainconfig.TransactionSizeLimit
-	if sizeLimit == 0 {
-		sizeLimit = DefaultTxPoolConfig.TransactionSizeLimit
+	next := pool.pendingBlock.Load()
+	if err := types.CheckTransactionType(pool.chainconfig, next, tx.Type()); err != nil {
+		return err
 	}
 	// Reject transactions over 64KB (or manually set limit) to prevent DOS attacks
-	if float64(tx.Size()) > float64(sizeLimit*1024) {
+	if tx.Size() > pool.transactionSizeLimit() {
 		return ErrOversizedData
 	}
 
@@ -576,14 +577,26 @@ func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 		return ErrInsufficientFunds
 	}
 	// Ensure the transaction has more gas than the basic tx fee.
-	intrGas, err := IntrinsicGas(tx.Data(), tx.To() == nil)
+	intrGas, err := intrinsicGas(tx.Data(), tx.To() == nil, tx.IntrinsicGasOverhead())
 	if err != nil {
 		return err
 	}
 	if tx.Gas() < intrGas {
 		return ErrIntrinsicGas
 	}
+	if types.IsPQMigrationType(tx.Type()) {
+		_, err := checkPQMigration(pool.currentState, pool.chainconfig, next, tx.Type(), from, tx.Data())
+		return err
+	}
 	return nil
+}
+
+func (pool *TxPool) transactionSizeLimit() common.StorageSize {
+	limit := pool.chainconfig.TransactionSizeLimit
+	if limit == 0 {
+		limit = DefaultTxPoolConfig.TransactionSizeLimit
+	}
+	return common.StorageSize(limit) * 1024
 }
 
 // add validates a transaction and inserts it into the non-executable queue for later
@@ -845,6 +858,14 @@ func (pool *TxPool) addTxs(txs []*types.Transaction, local, sync bool) []error {
 		news = make([]*types.Transaction, 0, len(txs))
 	)
 	for i, tx := range txs {
+		if err := types.CheckTransactionType(pool.chainconfig, pool.pendingBlock.Load(), tx.Type()); err != nil {
+			errs[i] = err
+			continue
+		}
+		if tx.IsPQ() && tx.Size() > pool.transactionSizeLimit() {
+			errs[i] = ErrOversizedData
+			continue
+		}
 		// If the transaction is known, pre-set the error slot
 		if pool.all.Get(tx.Hash()) != nil {
 			errs[i] = ErrAlreadyKnown
@@ -1114,6 +1135,10 @@ func (pool *TxPool) runReorg(done chan struct{}, reset *txpoolResetRequest, dirt
 		// Nonces were reset, discard any events that became stale
 		for addr := range events {
 			events[addr].Forward(pool.pendingNonces.get(addr))
+			events[addr].Filter(func(tx *types.Transaction) bool {
+				return types.CheckTransactionType(pool.chainconfig, pool.pendingBlock.Load(), tx.Type()) != nil ||
+					(types.IsPQMigrationType(tx.Type()) && pool.all.Get(tx.Hash()) == nil)
+			})
 			if events[addr].Len() == 0 {
 				delete(events, addr)
 			}
@@ -1166,6 +1191,9 @@ func (pool *TxPool) runReorg(done chan struct{}, reset *txpoolResetRequest, dirt
 // reset retrieves the current state of the blockchain and ensures the content
 // of the transaction pool is valid with regard to the chain state.
 func (pool *TxPool) Reset(oldHead, newHead *types.Header) {
+	if newHead == nil {
+		newHead = pool.chain.CurrentBlock().Header() // Special case during testing
+	}
 	// If we're reorging an old state, reinject all dropped transactions
 	var reinject types.Transactions
 
@@ -1190,13 +1218,18 @@ func (pool *TxPool) Reset(oldHead, newHead *types.Header) {
 				// there's nothing to add
 				if newNum < oldNum {
 					// If the reorg ended up on a lower number, it's indicative of setHead being the cause
-					log.Debug("Skipping transaction reset caused by setHead",
+					log.Debug("Skipping transaction reinjection after setHead",
 						"old", oldHead.Hash(), "oldnum", oldNum, "new", newHead.Hash(), "newnum", newNum)
+					rem = add
 				} else {
 					// If we reorged to a same or higher number, then it's not a case of setHead
 					log.Warn("Transaction pool reset with missing oldhead",
 						"old", oldHead.Hash(), "oldnum", oldNum, "new", newHead.Hash(), "newnum", newNum)
+					return
 				}
+			}
+			if add == nil {
+				log.Warn("Transaction pool reset with missing newhead", "new", newHead.Hash(), "newnum", newNum)
 				return
 			}
 			for rem.NumberU64() > add.NumberU64() {
@@ -1229,9 +1262,6 @@ func (pool *TxPool) Reset(oldHead, newHead *types.Header) {
 		}
 	}
 	// Initialize the internal state to the current head
-	if newHead == nil {
-		newHead = pool.chain.CurrentBlock().Header() // Special case during testing
-	}
 	statedb, err := pool.chain.StateAt(newHead.Root)
 	if err != nil {
 		log.Error("Failed to reset txpool state", "err", err)
@@ -1240,6 +1270,8 @@ func (pool *TxPool) Reset(oldHead, newHead *types.Header) {
 	pool.currentState = statedb
 	pool.pendingNonces = newTxNoncer(statedb)
 	pool.currentMaxGas = newHead.GasLimit
+	next := new(big.Int).Add(newHead.Number, big.NewInt(1))
+	pool.updateTransactionTypes(next)
 
 	// Inject any transactions discarded due to reorgs
 	log.Debug("Reinjecting stale transactions", "count", len(reinject))
@@ -1247,8 +1279,41 @@ func (pool *TxPool) Reset(oldHead, newHead *types.Header) {
 	pool.addTxsLocked(reinject, false)
 
 	// Update all fork indicator by next pending block number.
-	next := new(big.Int).Add(newHead.Number, big.NewInt(1))
 	pool.istanbul = pool.chainconfig.IsIstanbul(next)
+}
+
+func (pool *TxPool) updateTransactionTypes(next *big.Int) {
+	config := pool.chainconfig
+	previous := pool.pendingBlock.Swap(next)
+	if previous == nil {
+		return
+	}
+	forkChanged := config.IsPQTx(previous) != config.IsPQTx(next) ||
+		config.IsPQDefault(previous) != config.IsPQDefault(next) ||
+		config.IsPQRetireLegacy(previous) != config.IsPQRetireLegacy(next)
+	if !forkChanged && !config.IsPQTx(next) {
+		return
+	}
+	// Drop transactions whose type or migration state is no longer valid.
+	// Collect hashes under the lookup read lock and remove them afterwards.
+	var hashes []common.Hash
+	pool.all.Range(func(hash common.Hash, tx *types.Transaction, _ bool) bool {
+		if forkChanged && types.CheckTransactionType(config, next, tx.Type()) != nil {
+			hashes = append(hashes, hash)
+		} else if types.IsPQMigrationType(tx.Type()) {
+			from, err := types.Sender(pool.signer, tx)
+			if err == nil {
+				_, err = checkPQMigration(pool.currentState, config, next, tx.Type(), from, tx.Data())
+			}
+			if err != nil {
+				hashes = append(hashes, hash)
+			}
+		}
+		return true
+	}, true, true)
+	for _, hash := range hashes {
+		pool.removeTx(hash, true)
+	}
 }
 
 func (pool *TxPool) ResetHead(newHead *types.Header) {
@@ -1263,6 +1328,7 @@ func (pool *TxPool) ResetHead(newHead *types.Header) {
 	pool.currentState = statedb
 	pool.pendingNonces = newTxNoncer(statedb)
 	pool.currentMaxGas = newHead.GasLimit
+	pool.updateTransactionTypes(new(big.Int).Add(newHead.Number, big.NewInt(1)))
 
 	accounts := make([]common.Address, 0, len(pool.queue))
 	for addr := range pool.queue {

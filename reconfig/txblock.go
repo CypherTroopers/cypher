@@ -34,6 +34,7 @@ import (
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/reconfig/bftview"
+	"github.com/cypherium/cypher/reconfig/hotstuff"
 	"github.com/cypherium/cypher/trie"
 )
 
@@ -158,22 +159,44 @@ func (txS *txService) tryProposalNewBlock(blockType uint8) ([]byte, error) {
 
 // Verify txBlock
 func (txS *txService) verifyTxBlock(txblock *types.Block) error {
-	var retErr error
+	if txblock == nil {
+		return errors.New("cannot verify a nil proposal")
+	}
 	bc := txS.bc
 	kbc := txS.kbc
-	blockNum := txblock.NumberU64()
 	header := txblock.Header()
+	if header.Number == nil || !header.Number.IsUint64() {
+		return errors.New("invalid proposal block number")
+	}
+	blockNum := header.Number.Uint64()
+	pqFinality := bc.Config().IsPQConsensus(header.Number)
+	parent := bc.CurrentBlock()
 	log.Info("verifyTxBlock", "txblock num", blockNum)
 
-	if blockNum <= bc.CurrentBlockN() {
-		retErr = fmt.Errorf("invalid header, number:%d, current block number:%d", blockNum, bc.CurrentBlockN())
-		return retErr
+	if blockNum <= parent.NumberU64() {
+		return fmt.Errorf("invalid header, number:%d, current block number:%d", blockNum, parent.NumberU64())
+	}
+	if pqFinality {
+		// A signed vote can create a durable lock. Validate the exact canonical
+		// parent and the complete execution result before producing that vote,
+		// including when this node's mutable local view calls it the leader.
+		if blockNum-1 != parent.NumberU64() || header.ParentHash != parent.Hash() {
+			return fmt.Errorf("proposal does not extend the canonical head: %w", consensus.ErrUnknownAncestor)
+		}
+		if err := header.SanityCheckWithSTARKQC(bc.Config().IsPQStarkQC(header.Number)); err != nil {
+			return fmt.Errorf("invalid proposal header: %w", err)
+		}
+		if len(header.SignInfo.Signature) != 0 || len(header.SignInfo.Exceptions) != 0 {
+			return errors.New("proposal already contains a final certificate")
+		}
+		if core.BadHashes[txblock.Hash()] {
+			return core.ErrBlacklistedHash
+		}
 	}
 	if header.KeyHash != kbc.CurrentBlock().Hash() {
-		retErr = fmt.Errorf("keyhash:%x does not match current keyhash: %x", header.KeyHash, kbc.CurrentBlock().Hash())
-		return retErr
+		return fmt.Errorf("keyhash:%x does not match current keyhash: %x", header.KeyHash, kbc.CurrentBlock().Hash())
 	}
-	if bftview.IamLeader(txS.s.GetCurrentView().LeaderIndex) {
+	if !pqFinality && bftview.IamLeader(txS.s.GetCurrentView().LeaderIndex) {
 		return nil
 	}
 	err := bc.Engine().VerifyHeader(bc, header, false)
@@ -185,7 +208,7 @@ func (txS *txService) verifyTxBlock(txblock *types.Block) error {
 	}
 	err = bc.Validator().ValidateBody(txblock)
 	if err != nil {
-		if errors.Is(err, core.ErrKnownBlock) {
+		if errors.Is(err, core.ErrKnownBlock) && !pqFinality {
 			return nil
 		}
 		if isRecoverableBlockValidationError(err) {
@@ -193,30 +216,33 @@ func (txS *txService) verifyTxBlock(txblock *types.Block) error {
 			// after its parent is imported by the canonical chain syncer.
 			return err
 		}
-		return fmt.Errorf("invalid body: %w", err)
+		if !errors.Is(err, core.ErrKnownBlock) {
+			return fmt.Errorf("invalid body: %w", err)
+		}
 	}
-	/*
-		statedb, _, err := bc.State()
+	if pqFinality {
+		statedb, err := bc.StateAt(parent.Root())
 		if err != nil {
-			retErr = fmt.Errorf("cannot get statedb, error:%s", err.Error())
-			return retErr
+			return fmt.Errorf("cannot load proposal parent state: %w", err)
 		}
-		receipts, _, usedGas, err := bc.Processor.Process(txblock, statedb, vm.Config{})
+		receipts, _, usedGas, err := bc.Processor().Process(txblock, statedb, *bc.GetVMConfig())
 		if err != nil {
-			retErr = fmt.Errorf("cannot get receipts, error:%s", err.Error())
-			return retErr
+			return fmt.Errorf("invalid proposal execution: %w", err)
 		}
-		err = bc.Validator.ValidateState(txblock, bc.GetBlockByHash(txblock.ParentHash()), statedb, receipts, usedGas)
-		if err != nil {
-			retErr = fmt.Errorf("Invalid state, error:%s", err.Error())
-			return retErr
+		if err := bc.Validator().ValidateState(txblock, statedb, receipts, usedGas); err != nil {
+			return fmt.Errorf("invalid proposal state: %w", err)
 		}
-	*/
+		// StateAt created a disposable state. Do not commit speculative
+		// balances, nonces or migration registry changes during voting.
+		if bc.CurrentBlock().Hash() != parent.Hash() {
+			return hotstuff.ErrOldState
+		}
+	}
 	return nil
 }
 
 // New txBlock done, when consensus agreement completed
-func (txS *txService) decideNewBlock(block *types.Block, sig []byte, mask []byte) error {
+func (txS *txService) decideNewBlock(block *types.Block, sig, mask, pqQC []byte, round uint64) error {
 	if block == nil {
 		return fmt.Errorf("cannot decide nil block")
 	}
@@ -224,6 +250,40 @@ func (txS *txService) decideNewBlock(block *types.Block, sig []byte, mask []byte
 	bc := txS.bc
 	if bc.HasBlockAndState(block.Hash(), block.NumberU64()) {
 		return nil
+	}
+	if bc.Config().IsPQConsensus(block.Number()) {
+		var err error
+		switch {
+		case types.IsSTARKQC(pqQC):
+			if !bc.Config().IsPQStarkQC(block.Number()) {
+				return hotstuff.ErrInvalidPQQC
+			}
+			if bc.Config().IsPQDefault(block.Number()) {
+				if len(sig) != 0 {
+					return hotstuff.ErrInvalidPQQC
+				}
+				_, err = types.DecodeSTARKQC(pqQC)
+				sig = pqQC
+			} else {
+				// P2 represents the PQ quorum with a STARK while retaining the BLS
+				// authentication required throughout the dual-signature phase.
+				sig, err = types.EncodeHybridSTARKQC(sig, pqQC)
+			}
+		case bc.Config().IsPQDefault(block.Number()):
+			if len(sig) != 0 {
+				return hotstuff.ErrInvalidPQQC
+			}
+			sig, err = hotstuff.EncodePQOnlyQC(pqQC)
+		default:
+			sig, err = hotstuff.EncodeDualQC(sig, pqQC)
+		}
+		if err != nil {
+			return err
+		}
+		sig, err = types.EncodeFinalityQC(round, sig)
+		if err != nil {
+			return err
+		}
 	}
 	block.SetSignature(sig, mask)
 	//	log.Info("decideNewBlock", "extra", block.Extra())
@@ -237,7 +297,7 @@ func (txS *txService) decideNewBlock(block *types.Block, sig []byte, mask []byte
 	return nil
 }
 
-//-----------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------
 func (txS *txService) procBlockDone(newBlock *types.Block) {
 	log.Info("chainBlockEvent...", "number", newBlock.NumberU64())
 	txS.txPool.RemoveBatch(newBlock.Transactions())

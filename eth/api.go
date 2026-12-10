@@ -19,6 +19,7 @@ package eth
 import (
 	"compress/gzip"
 	"context"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"io"
@@ -29,12 +30,15 @@ import (
 	//	"runtime"
 	"strings"
 
+	"github.com/cypherium/cypher/accounts"
+	"github.com/cypherium/cypher/accounts/keystore"
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/hexutil"
 	"github.com/cypherium/cypher/core"
 	"github.com/cypherium/cypher/core/rawdb"
 	"github.com/cypherium/cypher/core/state"
 	"github.com/cypherium/cypher/core/types"
+	"github.com/cypherium/cypher/crypto/bls"
 	"github.com/cypherium/cypher/internal/ethapi"
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/rlp"
@@ -152,10 +156,12 @@ func (api *PrivateMinerAPI) Start(threads *int) error {
 */
 func (api *PrivateMinerAPI) Start(threads *int, addr common.Address, password string) error {
 	var (
-		err    error
-		eb     common.Address
-		prvKey ed25519.PrivateKey
-		pubKey ed25519.PublicKey
+		err                  error
+		eb                   common.Address
+		prvKey               ed25519.PrivateKey
+		pubKey               ed25519.PublicKey
+		pqProof, pqOnlyProof string
+		pqKey                *mldsa.PrivateKey
 	)
 
 	if api.e.IsMining() || api.e.ServiceIsRunning() {
@@ -180,6 +186,28 @@ func (api *PrivateMinerAPI) Start(threads *int, addr common.Address, password st
 				}
 				server.Public = common.HexString(pubKey)
 				server.Private = common.HexString(prvKey)
+				if api.e.blockchain.Config().PQKeyRegistrationBlock != nil {
+					pqKey, err = validatorMLDSAKey(wallet, account, password)
+					if err != nil && !errors.Is(err, keystore.ErrNoMLDSAKey) {
+						return err
+					}
+					if pqKey != nil {
+						config := api.e.blockchain.Config()
+						height := new(big.Int).Add(api.e.blockchain.CurrentBlock().Number(), common.Big1)
+						if !config.IsPQRetireLegacy(height) {
+							pqProof, err = api.validatorPQProof(account.Address, pqKey, prvKey)
+							if err != nil {
+								return err
+							}
+						}
+						if config.PQRetireLegacyBlock != nil {
+							pqOnlyProof, err = bftview.CreatePQOnlyCandidateProof(api.e.blockchain.PQKeyDomain(), account.Address, pubKey, pqKey)
+							if err != nil {
+								return err
+							}
+						}
+					}
+				}
 				//log.Info("miner.start", "addr", eb, "pub", server.Public)
 			}
 		}
@@ -197,7 +225,7 @@ func (api *PrivateMinerAPI) Start(threads *int, addr common.Address, password st
 	if err := api.e.WaitForConsensusSync(consensusSyncWaitTimeout); err != nil {
 		return err
 	}
-	if err := api.e.reconfig.MinerStart(server); err != nil {
+	if err := api.e.reconfig.MinerStart(server, pqKey); err != nil {
 		return err
 	}
 	// Start the miner and return
@@ -214,11 +242,64 @@ func (api *PrivateMinerAPI) Start(threads *int, addr common.Address, password st
 	//	log.Info("Updated mining threads", "threads", *threads)
 	//	th.SetThreads(*threads)
 	//}
-	if err := api.e.StartMining(true, eb, pubKey); err != nil {
+	if err := api.e.StartMining(true, eb, pubKey, pqProof, pqOnlyProof); err != nil {
 		api.e.reconfig.MinerStop()
 		return err
 	}
 	return nil
+}
+
+// ValidatorPQProof exports the chain-bound public registration proof for a local
+// validator. The private key material remains in the keystore and this call.
+func (api *PrivateMinerAPI) ValidatorPQProof(ctx context.Context, address common.Address, password string) (string, error) {
+	if !rpc.IsUnixIPC(ctx) {
+		return "", errors.New("validator PQ proof requires Unix IPC")
+	}
+	height := new(big.Int).Add(api.e.blockchain.CurrentBlock().Number(), common.Big1)
+	if api.e.blockchain.Config().IsPQRetireLegacy(height) {
+		return "", errors.New("legacy validator key registration is closed")
+	}
+	account := accounts.Account{Address: address}
+	wallet, err := api.e.AccountManager().Find(account)
+	if err != nil {
+		return "", err
+	}
+	_, secret, err := wallet.GetKeyPair(account, password)
+	if err != nil {
+		return "", err
+	}
+	defer clear(secret)
+	pqKey, err := validatorMLDSAKey(wallet, account, password)
+	if err != nil {
+		return "", err
+	}
+	return api.validatorPQProof(account.Address, pqKey, secret)
+}
+
+func validatorMLDSAKey(wallet accounts.Wallet, account accounts.Account, password string) (*mldsa.PrivateKey, error) {
+	pqWallet, ok := wallet.(interface {
+		GetMLDSAKey(accounts.Account, string) (*mldsa.PrivateKey, error)
+	})
+	if !ok {
+		return nil, keystore.ErrNoMLDSAKey
+	}
+	return pqWallet.GetMLDSAKey(account, password)
+}
+
+func (api *PrivateMinerAPI) validatorPQProof(coinbase common.Address, pqKey *mldsa.PrivateKey, secret []byte) (string, error) {
+	var blsKey bls.SecretKey
+	if len(secret) != 32 || blsKey.Deserialize(secret) != nil {
+		return "", errors.New("invalid local BLS key")
+	}
+	return bftview.CreatePQKeyProof(api.e.blockchain.PQKeyDomain(), coinbase, &blsKey, pqKey)
+}
+
+// StagePQKeys asks this node to propose a verified batch when it is leader.
+func (api *PrivateMinerAPI) StagePQKeys(ctx context.Context, proofs []string) error {
+	if !rpc.IsUnixIPC(ctx) {
+		return errors.New("staging validator PQ keys requires Unix IPC")
+	}
+	return api.e.reconfig.StagePQKeys(proofs)
 }
 
 // Stop terminates the miner, both at the consensus engine level as well as at

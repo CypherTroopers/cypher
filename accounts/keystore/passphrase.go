@@ -28,11 +28,14 @@ package keystore
 import (
 	"bytes"
 	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -69,7 +72,35 @@ const (
 
 	scryptR     = 8
 	scryptDKLen = 32
+
+	mldsaCipher    = "aes-256-gcm"
+	mldsaSaltSize  = 32
+	mldsaNonceSize = 12
+	mldsaTagSize   = 16
 )
+
+var (
+	errInvalidMLDSAKey       = errors.New("invalid ML-DSA-44 key record")
+	errMLDSAEncryptedStorage = errors.New("ML-DSA-44 requires an encrypted keystore")
+)
+
+// mldsaCryptoJSON follows the keystore's crypto field layout. The GCM tag is
+// part of CipherText, and the typed parameters permit validation before scrypt.
+type mldsaCryptoJSON struct {
+	Cipher       string           `json:"cipher"`
+	CipherText   string           `json:"ciphertext"`
+	CipherParams cipherparamsJSON `json:"cipherparams"`
+	KDF          string           `json:"kdf"`
+	KDFParams    mldsaScryptJSON  `json:"kdfparams"`
+}
+
+type mldsaScryptJSON struct {
+	N     int    `json:"n"`
+	R     int    `json:"r"`
+	P     int    `json:"p"`
+	DKLen int    `json:"dklen"`
+	Salt  string `json:"salt"`
+}
 
 type keyStorePassphrase struct {
 	keysDirPath string
@@ -87,12 +118,17 @@ func (ks keyStorePassphrase) GetKey(addr common.Address, filename, auth string) 
 	if err != nil {
 		return nil, err
 	}
+	return decryptKeyForAddress(keyjson, auth, addr)
+}
+
+func decryptKeyForAddress(keyjson []byte, auth string, addr common.Address) (*Key, error) {
 	key, err := DecryptKey(keyjson, auth)
 	if err != nil {
 		return nil, err
 	}
 	// Make sure we're really operating on the requested key (no swap attacks)
 	if key.Address != addr {
+		key.clearPrivateKeys()
 		return nil, fmt.Errorf("key content mismatch: have account %x, want %x", key.Address, addr)
 	}
 	return key, nil
@@ -109,6 +145,10 @@ func (ks keyStorePassphrase) StoreKey(filename string, key *Key, auth string) er
 	if err != nil {
 		return err
 	}
+	return ks.storeEncryptedKey(filename, key.Address, keyjson, auth)
+}
+
+func (ks keyStorePassphrase) storeEncryptedKey(filename string, addr common.Address, keyjson []byte, auth string) error {
 	// Write into temporary file
 	tmpName, err := writeTemporaryKeyFile(filename, keyjson)
 	if err != nil {
@@ -116,7 +156,7 @@ func (ks keyStorePassphrase) StoreKey(filename string, key *Key, auth string) er
 	}
 	if !ks.skipKeyFileVerification {
 		// Verify that we can decrypt the file with the given password.
-		_, err = ks.GetKey(key.Address, tmpName, auth)
+		verifiedKey, err := ks.GetKey(addr, tmpName, auth)
 		if err != nil {
 			msg := "An error was encountered when saving and verifying the keystore file. \n" +
 				"This indicates that the keystore is corrupted. \n" +
@@ -127,8 +167,36 @@ func (ks keyStorePassphrase) StoreKey(filename string, key *Key, auth string) er
 			//lint:ignore ST1005 This is a message for the user
 			return fmt.Errorf(msg, tmpName, err)
 		}
+		verifiedKey.clearPrivateKeys()
 	}
-	return os.Rename(tmpName, filename)
+	if err := os.Rename(tmpName, filename); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// storeMLDSASeed adds only the new field. Keep the existing key's encrypted
+// bytes, KDF parameters, and any other metadata when commissioning the PQ key.
+func (ks keyStorePassphrase) storeMLDSASeed(filename string, key *Key, keyjson []byte, auth string) error {
+	record, err := encryptMLDSASeed(key.MLDSASeed, auth, key.Address, ks.scryptN, ks.scryptP)
+	if err != nil {
+		return err
+	}
+	field, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(keyjson, &fields); err != nil {
+		return err
+	}
+	fields["mldsacrypto"] = field
+	updated, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	return ks.storeEncryptedKey(filename, key.Address, updated, auth)
 }
 
 func (ks keyStorePassphrase) JoinPath(filename string) string {
@@ -201,24 +269,36 @@ func EncryptKey(key *Key, auth string, scryptN, scryptP int) ([]byte, error) {
 		keyBytes = math.PaddedBigBytes(key.PrivateKey.D, 32)
 		cryptoStruct, err = EncryptDataV3(keyBytes, []byte(auth), scryptN, scryptP, "")
 	}
+	clear(keyBytes)
 	if err != nil {
 		return nil, err
 	}
 
-	encryptedKeyJSONV3 := encryptedKeyJSONV3{
-		hex.EncodeToString(key.Address[:]),
-		cryptoStruct,
-		key.Id.String(),
-		version,
+	encryptedKey := encryptedKeyJSONV3{
+		Address: hex.EncodeToString(key.Address[:]),
+		Crypto:  cryptoStruct,
+		Id:      key.Id.String(),
+		Version: version,
 	}
-	return json.Marshal(encryptedKeyJSONV3)
+	if len(key.MLDSASeed) != 0 {
+		if key.PrivateKey25519 == nil {
+			return nil, errMLDSARequiresValidator
+		}
+		encryptedKey.MLDSACrypto, err = encryptMLDSASeed(key.MLDSASeed, auth, key.Address, scryptN, scryptP)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return json.Marshal(encryptedKey)
 }
 
 // DecryptKey decrypts a key from a json blob, returning the private key itself.
 func DecryptKey(keyjson []byte, auth string) (*Key, error) {
-	// Parse the json into a simple map to fetch the key version
-	m := make(map[string]interface{})
-	if err := json.Unmarshal(keyjson, &m); err != nil {
+	var metadata struct {
+		Version     json.RawMessage `json:"version"`
+		MLDSACrypto json.RawMessage `json:"mldsacrypto"`
+	}
+	if err := json.Unmarshal(keyjson, &metadata); err != nil {
 		return nil, err
 	}
 	// Depending on the version try to parse one way or another
@@ -227,7 +307,8 @@ func DecryptKey(keyjson []byte, auth string) (*Key, error) {
 		err             error
 		isEd25519       bool
 	)
-	if version, ok := m["version"].(string); ok && version == "1" {
+	var legacyVersion string
+	if json.Unmarshal(metadata.Version, &legacyVersion) == nil && legacyVersion == "1" {
 		k := new(encryptedKeyJSONV1)
 		if err := json.Unmarshal(keyjson, k); err != nil {
 			return nil, err
@@ -245,24 +326,105 @@ func DecryptKey(keyjson []byte, auth string) (*Key, error) {
 		return nil, err
 	}
 
+	key := &Key{Id: uuid.UUID(keyId)}
 	if isEd25519 {
-		key := ed25519.PrivateKey(keyBytes)
-		publicKey := key.Public()
-
-		return &Key{
-			Id:              uuid.UUID(keyId),
-			Address:         crypto.PubKeyToAddressCypherium(publicKey.(ed25519.PublicKey)),
-			PrivateKey25519: keyBytes,
-		}, nil
+		if len(keyBytes) != ed25519.PrivateKeySize {
+			clear(keyBytes)
+			return nil, errors.New("invalid Ed25519 key length")
+		}
+		key.PrivateKey25519 = ed25519.PrivateKey(keyBytes)
+		key.Address = crypto.PubKeyToAddressCypherium(key.PrivateKey25519.Public().(ed25519.PublicKey))
+	} else {
+		key.PrivateKey = crypto.ToECDSAUnsafe(keyBytes)
+		clear(keyBytes)
+		if key.PrivateKey == nil {
+			return nil, errors.New("invalid ECDSA private key")
+		}
+		key.Address = crypto.PubkeyToAddress(key.PrivateKey.PublicKey)
 	}
 
-	key := crypto.ToECDSAUnsafe(keyBytes)
+	if len(metadata.MLDSACrypto) != 0 {
+		if !isEd25519 {
+			key.clearPrivateKeys()
+			return nil, errMLDSARequiresValidator
+		}
+		key.MLDSASeed, err = decryptMLDSASeed(metadata.MLDSACrypto, auth, key.Address)
+		if err != nil {
+			key.clearPrivateKeys()
+			return nil, err
+		}
+	}
+	return key, nil
+}
 
-	return &Key{
-		Id:         uuid.UUID(keyId),
-		Address:    crypto.PubkeyToAddress(key.PublicKey),
-		PrivateKey: key,
+func encryptMLDSASeed(seed []byte, auth string, address common.Address, n, p int) (*mldsaCryptoJSON, error) {
+	if len(seed) != mldsa.PrivateKeySize {
+		return nil, errInvalidMLDSAKey
+	}
+	salt := make([]byte, mldsaSaltSize)
+	nonce := make([]byte, mldsaNonceSize)
+	rand.Read(salt)
+	rand.Read(nonce)
+	aead, err := mldsaSeedAEAD(auth, salt, n, p)
+	if err != nil {
+		return nil, err
+	}
+	return &mldsaCryptoJSON{
+		Cipher:       mldsaCipher,
+		CipherText:   hex.EncodeToString(aead.Seal(nil, nonce, seed, mldsaSeedAAD(address))),
+		CipherParams: cipherparamsJSON{IV: hex.EncodeToString(nonce)},
+		KDF:          keyHeaderKDF,
+		KDFParams:    mldsaScryptJSON{N: n, R: scryptR, P: p, DKLen: scryptDKLen, Salt: hex.EncodeToString(salt)},
 	}, nil
+}
+
+func decryptMLDSASeed(encoded json.RawMessage, auth string, address common.Address) ([]byte, error) {
+	var record mldsaCryptoJSON
+	if err := json.Unmarshal(encoded, &record); err != nil {
+		return nil, fmt.Errorf("%w: %v", errInvalidMLDSAKey, err)
+	}
+	params := record.KDFParams
+	if record.Cipher != mldsaCipher || record.KDF != keyHeaderKDF || params.R != scryptR || params.DKLen != scryptDKLen ||
+		len(params.Salt) != 2*mldsaSaltSize || len(record.CipherParams.IV) != 2*mldsaNonceSize ||
+		len(record.CipherText) != 2*(mldsa.PrivateKeySize+mldsaTagSize) {
+		return nil, errInvalidMLDSAKey
+	}
+	salt, saltErr := hex.DecodeString(params.Salt)
+	nonce, nonceErr := hex.DecodeString(record.CipherParams.IV)
+	ciphertext, cipherErr := hex.DecodeString(record.CipherText)
+	if saltErr != nil || nonceErr != nil || cipherErr != nil {
+		return nil, errInvalidMLDSAKey
+	}
+	aead, err := mldsaSeedAEAD(auth, salt, params.N, params.P)
+	if err != nil {
+		return nil, err
+	}
+	seed, err := aead.Open(nil, nonce, ciphertext, mldsaSeedAAD(address))
+	if err != nil {
+		return nil, ErrDecrypt
+	}
+	return seed, nil
+}
+
+func mldsaSeedAEAD(auth string, salt []byte, n, p int) (cipher.AEAD, error) {
+	// Bound memory and work by the standard scrypt profile before allocating.
+	if n < 2 || n > StandardScryptN || p < 1 || p > StandardScryptN*StandardScryptP/n {
+		return nil, errInvalidMLDSAKey
+	}
+	key, err := scrypt.Key([]byte(auth), salt, n, scryptR, p, scryptDKLen)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errInvalidMLDSAKey, err)
+	}
+	defer clear(key)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+func mldsaSeedAAD(address common.Address) []byte {
+	return append([]byte("CPH-KEYSTORE-MLDSA44-v1"), address[:]...)
 }
 
 func DecryptDataV3(cryptoJson CryptoJSON, auth string) ([]byte, bool, error) {

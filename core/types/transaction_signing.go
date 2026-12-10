@@ -57,12 +57,21 @@ func MakeSigner(config *params.ChainConfig, blockNumber *big.Int) Signer {
 // MakeSignerCypher returns a Signer based on the given chain config ,Transaction V, block number.
 func MakeSignerAutoJudgement(config *params.ChainConfig, blockNumber *big.Int, Vb *big.Int) Signer {
 	var signer Signer
-	if Vb.Cmp(big.NewInt(28)) > 0 {
+	if Vb != nil && Vb.Cmp(big.NewInt(28)) > 0 {
 		signer = MakeSignerRecover(config, blockNumber, Vb)
 	} else {
 		signer = MakeSigner(config, blockNumber)
 	}
 	return signer
+}
+
+// MakeSignerForTransaction retains the legacy signer rules and selects the
+// configured chain ID for a native PQ transaction.
+func MakeSignerForTransaction(config *params.ChainConfig, blockNumber *big.Int, tx *Transaction) Signer {
+	if tx.IsPQ() {
+		return NewEIP155Signer(config.ChainID)
+	}
+	return MakeSignerAutoJudgement(config, blockNumber, tx.V())
 }
 
 // MakeSignerRecover returns a Signer based on the given chain config ,Transaction V, block number.
@@ -83,6 +92,9 @@ func MakeSignerRecover(config *params.ChainConfig, blockNumber, Vb *big.Int) Sig
 
 // SignTx signs the transaction using the given signer and private key
 func SignTx(tx *Transaction, s Signer, prv *ecdsa.PrivateKey) (*Transaction, error) {
+	if tx.IsPQ() {
+		return nil, ErrTxTypeNotSupported
+	}
 	h := s.Hash(tx)
 	sig, err := crypto.Sign(h[:], prv)
 	if err != nil {
@@ -141,7 +153,7 @@ func NewEIP155Signer(chainId *big.Int) EIP155Signer {
 		chainId = new(big.Int)
 	}
 	return EIP155Signer{
-		chainId:    chainId,
+		chainId:    new(big.Int).Set(chainId),
 		chainIdMul: new(big.Int).Mul(chainId, big.NewInt(2)),
 	}
 }
@@ -154,6 +166,9 @@ func (s EIP155Signer) Equal(s2 Signer) bool {
 var big8 = big.NewInt(8)
 
 func (s EIP155Signer) Sender(tx *Transaction) (common.Address, error) {
+	if tx.IsPQ() {
+		return tx.pqSender(s.chainId)
+	}
 	if !tx.Protected() {
 		return HomesteadSigner{}.Sender(tx)
 	}
@@ -183,6 +198,9 @@ func (s EIP155Signer) SignatureValues(tx *Transaction, sig []byte) (R, S, V *big
 // Hash returns the hash to be signed by the sender.
 // It does not uniquely identify the transaction.
 func (s EIP155Signer) Hash(tx *Transaction) common.Hash {
+	if tx.IsPQ() {
+		return tx.pqSigningHash()
+	}
 	return rlpHash([]interface{}{
 		tx.data.AccountNonce,
 		tx.data.Price,
@@ -210,6 +228,9 @@ func (hs HomesteadSigner) SignatureValues(tx *Transaction, sig []byte) (r, s, v 
 }
 
 func (hs HomesteadSigner) Sender(tx *Transaction) (common.Address, error) {
+	if tx.IsPQ() {
+		return common.Address{}, ErrTxTypeNotSupported
+	}
 	return recoverPlain(hs.Hash(tx), tx.data.R, tx.data.S, tx.data.V, true)
 }
 
@@ -246,10 +267,16 @@ func (fs FrontierSigner) Hash(tx *Transaction) common.Hash {
 }
 
 func (fs FrontierSigner) Sender(tx *Transaction) (common.Address, error) {
+	if tx.IsPQ() {
+		return common.Address{}, ErrTxTypeNotSupported
+	}
 	return recoverPlain(fs.Hash(tx), tx.data.R, tx.data.S, tx.data.V, false)
 }
 
 func (fs FrontierSigner) SenderWithChainId(tx *Transaction, id *big.Int) (common.Address, error) {
+	if tx.IsPQ() {
+		return common.Address{}, ErrTxTypeNotSupported
+	}
 	return recoverPlain(fs.Hash(tx), tx.data.R, tx.data.S, tx.data.V, false)
 }
 

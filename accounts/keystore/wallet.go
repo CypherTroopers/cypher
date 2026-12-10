@@ -17,6 +17,7 @@
 package keystore
 
 import (
+	"crypto/mldsa"
 	"math/big"
 
 	cypher "github.com/cypherium/cypher"
@@ -148,4 +149,11 @@ func (w *keystoreWallet) SignTxWithPassphrase(account accounts.Account, passphra
 }
 func (w *keystoreWallet) GetKeyPair(account accounts.Account, passphrase string) ([]byte, []byte, error) {
 	return w.keystore.GetKeyPair(account, passphrase)
+}
+
+func (w *keystoreWallet) GetMLDSAKey(account accounts.Account, passphrase string) (*mldsa.PrivateKey, error) {
+	if !w.Contains(account) {
+		return nil, accounts.ErrUnknownAccount
+	}
+	return w.keystore.GetMLDSAKey(account, passphrase)
 }

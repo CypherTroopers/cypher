@@ -25,6 +25,10 @@ var (
 	// ErrBlacklistedHash is returned if a block to import is on the blacklist.
 	ErrBlacklistedHash = errors.New("blacklisted hash")
 
+	// ErrUnexpectedUncles is returned for a P1+ transaction block carrying
+	// uncle headers or a nonempty uncle commitment.
+	ErrUnexpectedUncles = errors.New("uncles are not allowed from PQ consensus activation")
+
 	// ErrNoGenesis is returned when there is no Genesis Block.
 	ErrNoGenesis = errors.New("genesis not found in chain")
 )

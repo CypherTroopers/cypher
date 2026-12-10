@@ -2,15 +2,23 @@ package hotstuff
 
 import (
 	"bytes"
+	"context"
+	"crypto/mldsa"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"math/big"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/consensus"
+	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/crypto/bls"
+	"go.dedis.ch/protobuf"
 )
 
 func TestMain(m *testing.M) {
@@ -21,12 +29,15 @@ func TestMain(m *testing.M) {
 }
 
 type testApplication struct {
-	self       string
-	currentN   uint64
-	current    []byte
-	leader     string
-	publicKeys []*bls.PublicKey
-	memberIDs  []string
+	self        string
+	currentN    uint64
+	current     []byte
+	leader      string
+	publicKeys  []*bls.PublicKey
+	memberIDs   []string
+	pqCommittee *PQVoteCommittee
+	pqFork      uint64
+	pqDefault   uint64
 
 	checkErr      error
 	onNewViewErr  error
@@ -44,11 +55,216 @@ type testApplication struct {
 	onProposeCalls  int
 	onProposeView   []byte
 	onViewDoneCalls int
+	finalized       *SignedState
 	writes          []*HotstuffMessage
 	writeIDs        []string
 	writeResult     []error
 	broadcasts      []*HotstuffMessage
 	broadcastResult [][]error
+}
+
+type starkTestApplication struct {
+	*testApplication
+	fork   uint64
+	verify STARKQCVerifier
+	prove  STARKQCProver
+}
+
+func (a *starkTestApplication) STARKQCVerifier(height uint64) STARKQCVerifier {
+	if height < a.fork {
+		return nil
+	}
+	return a.verify
+}
+
+func (a *starkTestApplication) STARKQCProver(height uint64) STARKQCProver {
+	if height < a.fork {
+		return nil
+	}
+	return a.prove
+}
+
+func (a *starkTestApplication) CurrentState() ([]byte, string, uint64) {
+	return a.current, a.leader, a.currentN
+}
+
+func TestSTARKLeaderKeepsConsensusResponsive(t *testing.T) {
+	for _, scenario := range []string{"proof", "worker rejects", "view changes"} {
+		t.Run(scenario, func(t *testing.T) {
+			const height = 20
+			app := &starkTestApplication{testApplication: &testApplication{
+				self: "leader", currentN: height, leader: "leader", current: []byte("current view"), pqFork: 10, pqDefault: 12,
+				pqCommittee: &PQVoteCommittee{PublicKeys: make(map[string][]byte)},
+			}, fork: height}
+			var votes []*VoteInfo
+			for i := 0; i < 2; i++ {
+				_, member := newTestKey(t)
+				key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+				if err != nil {
+					t.Fatal(err)
+				}
+				app.publicKeys = append(app.publicKeys, member)
+				app.pqCommittee.PublicKeys[string(member.Serialize())] = key.PublicKey().Bytes()
+				votes = append(votes, &VoteInfo{Index: i, PubKey: member,
+					pqVote: &PqVote{TSig: bytes.Repeat([]byte{byte(i + 1)}, mldsa.MLDSA44SignatureSize)}})
+			}
+			proving := make(chan struct{})
+			release := make(chan struct{})
+			proof := []byte("test proof bytes")
+			app.verify = func(_ STARKQCStatement, got []byte) error {
+				if !bytes.Equal(got, proof) {
+					return ErrInvalidPQQC
+				}
+				return nil
+			}
+			app.prove = func(ctx context.Context, statement STARKQCStatement, signatures []byte) ([]byte, error) {
+				close(proving)
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-release:
+				}
+				if scenario == "worker rejects" || len(statement.PublicKeys) != 2 || !bytes.Equal(signatures, append(votes[0].pqVote.TSig, votes[1].pqVote.TSig...)) {
+					return nil, ErrInvalidPQQC
+				}
+				return proof, nil
+			}
+			hsm := NewHotstuffProtocolManager(app, nil, app.publicKeys[0])
+			v := hsm.createView(true, PhasePreCommit, app.leader, app.current, height)
+			v.proposedTState = []byte("proposed block")
+			v.prepareVoteInfo = votes
+			hsm.views[v.hash] = v
+			if err := hsm.finishPrepareVotes(v); err != nil {
+				t.Fatal(err)
+			}
+			job := hsm.starkWork
+			if job == nil || len(app.broadcasts) != 0 {
+				t.Fatal("leader published Decide before proving returned")
+			}
+			t.Cleanup(job.cancel)
+			select {
+			case <-proving:
+			case <-time.After(time.Second):
+				t.Fatal("prover was not called")
+			}
+			if err := hsm.handleTimerMsg(height - 1); err != nil || len(app.broadcasts) != 0 {
+				t.Fatalf("consensus did not remain responsive during proving: %v", err)
+			}
+			if scenario == "view changes" {
+				app.currentN++
+				if err := hsm.pollSTARKDecide(height); err != nil || !job.obsolete {
+					t.Fatalf("stale prover was not canceled: %v", err)
+				}
+			} else {
+				close(release)
+			}
+			select {
+			case result := <-job.done:
+				job.done <- result
+			case <-time.After(time.Second):
+				t.Fatal("prover did not complete")
+			}
+			if err := hsm.pollSTARKDecide(height - 1); err != nil || hsm.starkWork != nil {
+				t.Fatalf("could not finish proving job: %v", err)
+			}
+			if scenario == "view changes" {
+				if len(app.broadcasts) != 0 {
+					t.Fatal("stale proof was broadcast")
+				}
+				return
+			}
+			if len(app.broadcasts) != 1 || types.IsSTARKQC(app.broadcasts[0].pqCertificate()) != (scenario == "proof") {
+				t.Fatal("leader sent the wrong certificate after proving")
+			}
+		})
+	}
+}
+
+func TestArchivedSTARKQCWithWorker(t *testing.T) {
+	worker, witnessFile, proofFile := os.Getenv("CPH_STARK_QC_WORKER"), os.Getenv("CPH_STARK_QC_WITNESS"), os.Getenv("CPH_STARK_QC_PROOF")
+	if witnessFile == "" {
+		t.Skip("requires an archived Cypherium QC witness and STARK proof")
+	}
+	backend, err := OpenSTARKQCWorker(worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness, err := os.ReadFile(witnessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var archive struct {
+		Digest  string `json:"vote_digest_hex"`
+		Signers []struct {
+			Key       string `json:"mldsa44_public_key_hex"`
+			Signature string `json:"mldsa44_signature_hex"`
+		} `json:"signers"`
+	}
+	if err := json.Unmarshal(witness, &archive); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := hex.DecodeString(archive.Digest)
+	if err != nil || len(digest) != common.HashLength {
+		t.Fatalf("archived vote digest: %v", err)
+	}
+	statement := STARKQCStatement{Digest: common.BytesToHash(digest)}
+	for _, signer := range archive.Signers {
+		key, err := hex.DecodeString(signer.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statement.PublicKeys = append(statement.PublicKeys, key)
+	}
+	proof, err := os.ReadFile(proofFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.Verify(statement, proof); err != nil {
+		t.Fatalf("archived QC: %v", err)
+	}
+	wrong := statement
+	wrong.Digest[0] ^= 1
+	if err := backend.Verify(wrong, proof); err == nil {
+		t.Fatal("accepted the proof for a different signing digest")
+	}
+	if err := backend.Verify(statement, append(proof, 0)); err == nil {
+		t.Fatal("accepted a proof with trailing bytes")
+	}
+	if os.Getenv("CPH_STARK_QC_REPROVE") != "1" {
+		return
+	}
+	var signatures []byte
+	for _, signer := range archive.Signers {
+		signature, err := hex.DecodeString(signer.Signature)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signatures = append(signatures, signature...)
+	}
+	// Let the isolated measurement finish even if proving misses the view budget.
+	const limit = 5 * time.Minute
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	start := time.Now()
+	fresh, err := backend.Prove(ctx, statement, signatures)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("prove %d signatures after %s: %v", len(archive.Signers), elapsed, err)
+	}
+	if err := backend.Verify(statement, fresh); err != nil {
+		t.Fatalf("independent verification of fresh proof: %v", err)
+	}
+	qc, err := types.EncodeSTARKQC(fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const viewBudget = 180 * time.Second
+	t.Logf("fresh proof verified: %d signers, %d proof bytes, %d QC bytes, %.3f seconds, within 180 seconds: %t",
+		len(archive.Signers), len(fresh), len(qc), elapsed.Seconds(), elapsed <= viewBudget)
+}
+
+func TestSTARKDecideKeepsLargeQCAndChecksProof(t *testing.T) {
+	testFinalitySTARKDecide(t, true)
 }
 
 func (a *testApplication) Self() string { return a.self }
@@ -74,6 +290,18 @@ func (a *testApplication) Broadcast(msg *HotstuffMessage) []error {
 
 func (a *testApplication) GetPublicKey() []*bls.PublicKey { return a.publicKeys }
 
+func (a *testApplication) PQVoteCommittee(_ []byte, _ uint64) *PQVoteCommittee {
+	return a.pqCommittee
+}
+
+func (a *testApplication) IsPQConsensus(height uint64) bool {
+	return a.pqFork != 0 && height >= a.pqFork
+}
+
+func (a *testApplication) IsPQDefault(height uint64) bool {
+	return a.pqDefault != 0 && height >= a.pqDefault
+}
+
 func (a *testApplication) ReplicaID(publicKey *bls.PublicKey) string {
 	for index, member := range a.publicKeys {
 		if member != nil && member.IsEqual(publicKey) {
@@ -97,8 +325,9 @@ func (a *testApplication) OnPropose(_ []byte, _ []byte, prepareView []byte) erro
 	return a.onProposeErr
 }
 
-func (a *testApplication) OnViewDone(*SignedState) error {
+func (a *testApplication) OnViewDone(state *SignedState) error {
 	a.onViewDoneCalls++
+	a.finalized = state
 	return a.onViewDoneErr
 }
 
@@ -557,6 +786,7 @@ func TestPrepareBroadcastRetriesStagedProposal(t *testing.T) {
 		self:            "leader",
 		currentN:        20,
 		publicKeys:      []*bls.PublicKey{public},
+		memberIDs:       []string{"leader"},
 		proposeT:        []byte("block-21"),
 		broadcastResult: [][]error{{sendErr}, {nil}},
 	}
@@ -578,6 +808,12 @@ func TestPrepareBroadcastRetriesStagedProposal(t *testing.T) {
 	if staged == nil {
 		t.Fatal("Prepare was not staged")
 	}
+	if len(staged.LeaderSig) == 0 {
+		t.Fatal("staged Prepare has no leader signature")
+	}
+	if err := hsm.verifyPrepareLeader(staged); err != nil {
+		t.Fatalf("staged Prepare leader signature: %v", err)
+	}
 
 	hsm.lastPendingRetry = time.Now().Add(-pendingRetryInterval)
 	if err := hsm.HandleMessage(&HotstuffMessage{Code: MsgTimer, Number: 20}); err != nil {
@@ -590,8 +826,390 @@ func TestPrepareBroadcastRetriesStagedProposal(t *testing.T) {
 		t.Fatalf("Propose calls = %d, want 1", app.proposeCalls)
 	}
 	if len(app.broadcasts) != 2 || app.broadcasts[1].DataB == nil ||
-		app.broadcasts[0].ViewId != app.broadcasts[1].ViewId {
+		app.broadcasts[0].ViewId != app.broadcasts[1].ViewId ||
+		!bytes.Equal(app.broadcasts[0].LeaderSig, app.broadcasts[1].LeaderSig) {
 		t.Fatalf("Prepare retry did not reuse staged proposal: %#v", app.broadcasts)
+	}
+}
+
+func TestPrepareLeaderAuthentication(t *testing.T) {
+	leaderSecret, leaderPublic := newTestKey(t)
+	_, otherPublic := newTestKey(t)
+	app := &testApplication{publicKeys: []*bls.PublicKey{leaderPublic}, memberIDs: []string{"leader"}}
+	hsm := NewHotstuffProtocolManager(app, leaderSecret, leaderPublic)
+	prepare := hsm.newMsg(MsgPrepare, 42, common.Hash{1}, nil, []byte("proposal"), nil)
+	prepare.Id = "leader"
+	prepare.DataE = []byte("view")
+	prepare.LeaderSig = append([]byte{prepareSignatureV1}, leaderSecret.SignHash(prepareDigest(prepare)).Serialize()...)
+
+	originalStrict := StrictPrepare.Swap(true)
+	t.Cleanup(func() { StrictPrepare.Store(originalStrict) })
+	if err := hsm.verifyPrepareLeader(prepare); err != nil {
+		t.Fatalf("signed Prepare: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		change func(*HotstuffMessage)
+		want   error
+	}{
+		{"missing signature", func(m *HotstuffMessage) { m.LeaderSig = nil }, ErrPrepareUnsigned},
+		{"missing signature payload", func(m *HotstuffMessage) { m.LeaderSig = []byte{prepareSignatureV1} }, ErrPrepareBadLeader},
+		{"unsupported version", func(m *HotstuffMessage) { m.LeaderSig[0]++ }, ErrPrepareBadLeader},
+		{"unregistered key", func(m *HotstuffMessage) { m.PubKey = otherPublic.Serialize() }, ErrPrepareBadLeader},
+		{"wrong sender identity", func(m *HotstuffMessage) { m.Id = "other" }, ErrPrepareBadLeader},
+		{"different proposal", func(m *HotstuffMessage) { m.DataB = []byte("different") }, ErrPrepareBadLeader},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := cloneHotstuffMessage(prepare)
+			tc.change(msg)
+			if err := hsm.verifyPrepareLeader(msg); !errors.Is(err, tc.want) {
+				t.Fatalf("verifyPrepareLeader = %v, want %v", err, tc.want)
+			}
+		})
+	}
+
+	StrictPrepare.Store(false)
+	unsigned := cloneHotstuffMessage(prepare)
+	unsigned.LeaderSig = nil
+	if err := hsm.verifyPrepareLeader(unsigned); err != nil {
+		t.Fatalf("legacy Prepare in permissive mode: %v", err)
+	}
+	originalCheck := CheckLeader.Swap(true)
+	t.Cleanup(func() { CheckLeader.Store(originalCheck) })
+	app.leader = "expected leader"
+	if err := hsm.verifyPrepareLeader(prepare); !errors.Is(err, ErrPrepareBadLeader) {
+		t.Fatalf("unexpected local leader: %v", err)
+	}
+	app.leader = "leader"
+	if err := hsm.verifyPrepareLeader(prepare); err != nil {
+		t.Fatalf("expected local leader: %v", err)
+	}
+}
+
+func TestPrepareLeaderSignatureProtobufCompatibility(t *testing.T) {
+	type legacy struct {
+		Code       uint32
+		Number     uint64
+		ViewId     common.Hash
+		Id         string
+		PubKey     []byte
+		DataA      []byte
+		DataB      []byte
+		DataC      []byte
+		DataD      []byte
+		DataE      []byte
+		DataF      []byte
+		ReceivedAt time.Time
+	}
+	old := legacy{
+		Code: MsgPrepare, Number: 9, ViewId: common.Hash{5}, Id: "leader",
+		PubKey: []byte{1}, DataA: []byte{2}, DataB: []byte{3}, DataC: []byte{4},
+		DataD: []byte{5}, DataE: []byte{6}, DataF: []byte{7},
+		ReceivedAt: time.Unix(42, 0).UTC(),
+	}
+	encoded, err := protobuf.Encode(&old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var current HotstuffMessage
+	if err := protobuf.Decode(encoded, &current); err != nil {
+		t.Fatal(err)
+	}
+	if len(current.LeaderSig) != 0 {
+		t.Fatal("legacy Prepare decoded with a leader signature")
+	}
+	current.LeaderSig = []byte{prepareSignatureV1, 25}
+	encoded, err = protobuf.Encode(&current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decodedLegacy legacy
+	if err := protobuf.Decode(encoded, &decodedLegacy); err != nil {
+		t.Fatal(err)
+	}
+	decodedLegacy.ReceivedAt = decodedLegacy.ReceivedAt.UTC()
+	if !reflect.DeepEqual(decodedLegacy, old) {
+		t.Fatalf("legacy protobuf decoded as %+v, want %+v", decodedLegacy, old)
+	}
+	var decodedCurrent HotstuffMessage
+	if err := protobuf.Decode(encoded, &decodedCurrent); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(decodedCurrent.LeaderSig, current.LeaderSig) {
+		t.Fatalf("leader signature = %x, want %x", decodedCurrent.LeaderSig, current.LeaderSig)
+	}
+}
+
+func TestPendingMessageKeyIncludesLeaderSignature(t *testing.T) {
+	original := &HotstuffMessage{Code: MsgPrepare, LeaderSig: []byte{prepareSignatureV1, 8}}
+	before, err := pendingMessageKey(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := cloneHotstuffMessage(original)
+	copied.LeaderSig[1]++
+	after, err := pendingMessageKey(copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if original.LeaderSig[1] != 8 || before == after {
+		t.Fatal("signature copy or pending message identity lost the leader signature")
+	}
+}
+
+func TestPQVoteProtobufBackwardCompatibility(t *testing.T) {
+	type legacy struct {
+		Code       uint32
+		Number     uint64
+		ViewId     common.Hash
+		Id         string
+		PubKey     []byte
+		DataA      []byte
+		DataB      []byte
+		DataC      []byte
+		DataD      []byte
+		DataE      []byte
+		DataF      []byte
+		ReceivedAt time.Time
+		LeaderSig  []byte
+	}
+	old := legacy{
+		Code: MsgVotePrepare, Number: 10, ViewId: common.Hash{1}, Id: "replica",
+		PubKey: []byte{2}, DataB: []byte{3}, DataC: []byte{4}, ReceivedAt: time.Unix(42, 0).UTC(),
+	}
+	encodedOld, err := protobuf.Encode(&old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var current HotstuffMessage
+	if err := protobuf.Decode(encodedOld, &current); err != nil || current.PqVote != nil {
+		t.Fatalf("legacy vote gained a PQ field: %v", err)
+	}
+	nilVote, err := protobuf.Encode(&current)
+	if err != nil || !bytes.Equal(encodedOld, nilVote) {
+		t.Fatalf("nil PQ field changed the wire encoding: %v", err)
+	}
+	current.PqVote = &PqVote{
+		Ver: pqVoteVersion, Param: pqVoteMLDSA44,
+		TSig: bytes.Repeat([]byte{7}, mldsa.MLDSA44SignatureSize),
+	}
+	encodedNew, err := protobuf.Encode(&current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var baseline, decodedOld legacy
+	if err := protobuf.Decode(encodedOld, &baseline); err != nil {
+		t.Fatal(err)
+	}
+	if err := protobuf.Decode(encodedNew, &decodedOld); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(baseline, decodedOld) {
+		t.Fatal("reading field 14 in a legacy decoder changed the legacy fields")
+	}
+	var decodedField struct {
+		Vote *PqVote `protobuf:"14"`
+	}
+	if err := protobuf.Decode(encodedNew, &decodedField); err != nil {
+		t.Fatal(err)
+	}
+	got, want := decodedField.Vote, current.PqVote
+	if got == nil || got.Ver != want.Ver || got.Param != want.Param || !bytes.Equal(got.KSig, want.KSig) || !bytes.Equal(got.TSig, want.TSig) {
+		t.Fatal("could not round-trip the PQ vote in field 14")
+	}
+}
+
+func TestPendingPQVoteCopyAndKey(t *testing.T) {
+	original := &HotstuffMessage{Code: MsgVotePrepare, PqVote: &PqVote{Ver: 1, Param: 2, KSig: []byte{1}, TSig: []byte{2}}}
+	before, err := pendingMessageKey(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := cloneHotstuffMessage(original)
+	copied.PqVote.TSig[0]++
+	after, err := pendingMessageKey(copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if original.PqVote.TSig[0] != 2 || before == after {
+		t.Fatal("copy or queue identity lost the PQ vote")
+	}
+	copied.PqVote.TSig = make([]byte, mldsa.MLDSA44SignatureSize+1)
+	if cloneHotstuffMessage(copied).PqVote != nil {
+		t.Fatal("pending message retained an oversized PQ signature")
+	}
+}
+
+func TestPrepareEmitsRegisteredPQVote(t *testing.T) {
+	blsKey, blsPublic := newTestKey(t)
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := []byte("authenticated view")
+	height := uint64(12)
+	chainID := big.NewInt(16166)
+	genesis, keyBlock := common.Hash{1}, common.Hash{2}
+	domain := NewPQVoteDomain(genesis, chainID, keyBlock)
+	binding := &PQVoteCommittee{Domain: domain, PublicKeys: map[string][]byte{string(blsPublic.Serialize()): key.PublicKey().Bytes()}}
+	app := &testApplication{self: "replica", publicKeys: []*bls.PublicKey{blsPublic}, pqCommittee: binding}
+	hsm := NewHotstuffProtocolManager(app, blsKey, blsPublic)
+	hsm.SetPQSigningKey(key)
+	viewID := crypto.Keccak256Hash([]byte("leader"), state)
+	prepare := &HotstuffMessage{
+		Code: MsgPrepare, Number: height, ViewId: viewID, Id: "leader",
+		PubKey: blsPublic.Serialize(), DataA: []byte("key state"), DataB: []byte("transaction state"),
+		DataC: blsKey.SignHash(crypto.Keccak256(state)).Serialize(), DataD: []byte{1}, DataE: state,
+	}
+	if err := hsm.HandleMessage(prepare); err != nil {
+		t.Fatal(err)
+	}
+	if len(app.writes) != 1 || app.writes[0].PqVote == nil {
+		t.Fatalf("registered validator emitted no PQ vote")
+	}
+	vote := app.writes[0].PqVote
+	view := hsm.views[viewID]
+	if !verifyPQVote(view, vote, binding, blsPublic.Serialize()) {
+		t.Fatal("registered PQ vote did not verify")
+	}
+	digest := domain.Digest(height, prepare.DataB)
+	if mldsa.Verify(key.PublicKey(), digest[:], vote.TSig, &mldsa.Options{Context: PQVoteKContext}) == nil {
+		t.Fatal("transaction-state vote verified under the key-state context")
+	}
+	for _, other := range []PQVoteDomain{
+		NewPQVoteDomain(common.Hash{9}, chainID, keyBlock),
+		NewPQVoteDomain(genesis, big.NewInt(16167), keyBlock),
+		NewPQVoteDomain(genesis, chainID, common.Hash{9}),
+	} {
+		if verifyPQVote(view, vote, &PQVoteCommittee{Domain: other, PublicKeys: binding.PublicKeys}, blsPublic.Serialize()) {
+			t.Fatal("PQ vote verified for a different chain or signing committee")
+		}
+	}
+	if verifyPQVote(view, vote, binding, []byte("different BLS identity")) {
+		t.Fatal("PQ vote verified for a different BLS identity")
+	}
+	otherView := *view
+	otherView.number++
+	if verifyPQVote(&otherView, vote, binding, blsPublic.Serialize()) {
+		t.Fatal("PQ vote verified at a different transaction height")
+	}
+	otherView = *view
+	otherView.proposedTState = []byte("different transaction state")
+	if verifyPQVote(&otherView, vote, binding, blsPublic.Serialize()) {
+		t.Fatal("PQ vote verified for different proposal bytes")
+	}
+	app.pqCommittee = &PQVoteCommittee{Domain: domain}
+	otherView.pqCommittee = nil
+	if hsm.signPQVote(&otherView, blsPublic.Serialize()) != nil {
+		t.Fatal("validator signed a PQ vote before its key was registered")
+	}
+}
+
+func TestAggregateQCCollectsPQVotesInSignerOrder(t *testing.T) {
+	const members = 5
+	blsKeys := make([]*bls.SecretKey, members)
+	pqKeys := make([]*mldsa.PrivateKey, members)
+	binding := &PQVoteCommittee{
+		Domain:     NewPQVoteDomain(common.Hash{1}, big.NewInt(16166), common.Hash{2}),
+		PublicKeys: make(map[string][]byte),
+	}
+	app := &testApplication{self: "leader", pqCommittee: binding}
+	for i := 0; i < members; i++ {
+		secret, member := newTestKey(t)
+		app.publicKeys = append(app.publicKeys, member)
+		blsKeys[i] = secret
+		key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pqKeys[i] = key
+		binding.PublicKeys[string(member.Serialize())] = key.PublicKey().Bytes()
+	}
+	hsm := NewHotstuffProtocolManager(app, nil, nil)
+	view := hsm.createView(true, PhasePreCommit, "leader", []byte("view"), 15)
+	view.proposedTState = []byte("proposal")
+	hsm.views[view.hash] = view
+	makeVote := func(blsIndex, pqIndex int) *HotstuffMessage {
+		t.Helper()
+		public := app.publicKeys[blsIndex].Serialize()
+		msg := &HotstuffMessage{
+			Code: MsgVotePrepare, Number: view.number, ViewId: view.hash, Id: "replica",
+			PubKey: public, DataC: blsKeys[blsIndex].SignHash(crypto.Keccak256(view.proposedTState)).Serialize(),
+		}
+		if pqIndex >= 0 {
+			digest := binding.Domain.Digest(view.number, view.proposedTState)
+			signature, err := pqKeys[pqIndex].SignDeterministic(digest[:], &mldsa.Options{Context: PQVoteTContext})
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg.PqVote = &PqVote{Ver: pqVoteVersion, Param: pqVoteMLDSA44, TSig: signature}
+		}
+		return msg
+	}
+	wrong := makeVote(3, 0)
+	if err := hsm.HandleMessage(wrong); !errors.Is(err, ErrInsufficientQC) || view.prepareVoteInfo[0].pqVote != nil {
+		t.Fatalf("wrong PQ signer affected the valid BLS vote: %v", err)
+	}
+	corrected := makeVote(3, 3)
+	if err := hsm.HandleMessage(corrected); err != nil || len(view.prepareVoteInfo) != 1 || view.prepareVoteInfo[0].pqVote == nil {
+		t.Fatalf("a correct retry did not upgrade its existing vote: %v", err)
+	}
+	corrected.PqVote.TSig[0] ^= 1
+	invalid := makeVote(1, 0)
+	if err := hsm.HandleMessage(invalid); !errors.Is(err, ErrInsufficientQC) {
+		t.Fatal(err)
+	}
+	if err := hsm.HandleMessage(makeVote(4, -1)); !errors.Is(err, ErrInsufficientQC) {
+		t.Fatal(err)
+	}
+	if err := hsm.HandleMessage(makeVote(0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	qc := view.qc["prepare"]
+	if !bytes.Equal(qc.mask, []byte{0x1b}) || len(qc.pqVotes) != 2 ||
+		qc.pqVotes[0].index != 0 || qc.pqVotes[1].index != 3 {
+		t.Fatalf("mask or verified PQ signer order incorrect: mask %x, PQ count %d", qc.mask, len(qc.pqVotes))
+	}
+	if !verifyPQVote(view, qc.pqVotes[1].vote, binding, app.publicKeys[3].Serialize()) {
+		t.Fatal("changing the message buffer changed the collected PQ vote")
+	}
+	decide := app.broadcasts[0]
+	if decide.PqVote != nil || !VerifySignature(decide.DataB, decide.DataC, view.proposedTState, app.publicKeys, CalcThreshold(members)) {
+		t.Fatal("optional PQ votes changed the BLS certificate or Decide encoding")
+	}
+}
+
+func TestQCSignerMask(t *testing.T) {
+	const members = 10
+	signerIndexes := map[int]bool{0: true, 1: true, 3: true, 5: true, 6: true, 7: true, 9: true}
+	app := &testApplication{}
+	signers := make([]*VoteInfo, 0, len(signerIndexes))
+	data := []byte("quorum state")
+	for i := 0; i < members; i++ {
+		secret, public := newTestKey(t)
+		app.publicKeys = append(app.publicKeys, public)
+		if signerIndexes[i] {
+			signers = append(signers, &VoteInfo{
+				Index: i, PubKey: public, KSign: signedHash(t, secret, data), ValidKSign: true,
+			})
+		}
+	}
+	hsm := NewHotstuffProtocolManager(app, nil, nil)
+	v := hsm.createView(true, PhaseTryPropose, "leader", data, 1)
+	if err := hsm.aggregateQC(v, "test", signers); err != nil {
+		t.Fatal(err)
+	}
+	qc := v.qc["test"]
+	if want := []byte{0xeb, 0x02}; !bytes.Equal(qc.mask, want) {
+		t.Fatalf("signer mask = %x, want %x", qc.mask, want)
+	}
+	if !VerifySignature(qc.kSign.Serialize(), qc.mask, data, app.publicKeys, CalcThreshold(members)) {
+		t.Fatal("valid signer mask failed quorum verification")
+	}
+	if got, want := MaskToExceptionIndexs(qc.mask, members), []int{2, 4, 8}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("exceptions = %v, want %v", got, want)
 	}
 }
 
@@ -740,5 +1358,43 @@ func TestPendingRejectsNonCommitteePublicKey(t *testing.T) {
 	})
 	if len(hsm.unhandledMsg) != 1 {
 		t.Fatal("message from a committee public key was not retained")
+	}
+}
+
+func TestDualQCRequiredAtActivation(t *testing.T) {
+	t.Run("dual", func(t *testing.T) { testHotstuffPQActivation(t, false) })
+	t.Run("PQ-only", func(t *testing.T) { testHotstuffPQActivation(t, true) })
+}
+
+func testHotstuffPQActivation(t *testing.T, pqOnly bool) {
+	testFinalityActivation(t, pqOnly)
+}
+
+func TestPQCertificateWireAndPendingIdentity(t *testing.T) {
+	certificate := []byte{2, 0, 1, 5}
+	original := &HotstuffMessage{Code: MsgDecide, PqQC: &certificate}
+	encoded, err := protobuf.Encode(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Certificate []byte `protobuf:"15"`
+	}
+	if err := protobuf.Decode(encoded, &wire); err != nil || !bytes.Equal(wire.Certificate, certificate) {
+		t.Fatalf("field 15 did not round-trip: %v", err)
+	}
+	var decoded HotstuffMessage
+	if err := protobuf.Decode(encoded, &decoded); err != nil || !bytes.Equal(decoded.pqCertificate(), certificate) {
+		t.Fatalf("message did not recover field 15: %v", err)
+	}
+	copied := cloneHotstuffMessage(&decoded)
+	key, err := pendingMessageKey(&decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	(*copied.PqQC)[3]++
+	otherKey, err := pendingMessageKey(copied)
+	if err != nil || key == otherKey || (*decoded.PqQC)[3] != 5 {
+		t.Fatalf("pending copy or key did not preserve certificate identity: %v", err)
 	}
 }

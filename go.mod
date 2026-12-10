@@ -1,10 +1,11 @@
 module github.com/cypherium/cypher
 
-go 1.26.2
+go 1.27.0
 
 require (
 	github.com/Azure/azure-storage-blob-go v0.7.0
 	github.com/Azure/azure-storage-go v0.0.0
+	github.com/ProtonMail/go-crypto v1.5.2
 	github.com/VictoriaMetrics/fastcache v1.5.7
 	github.com/aristanetworks/goarista v0.0.0-20170210015632-ea17b1a17847
 	github.com/aws/aws-sdk-go v1.25.48
@@ -50,10 +51,10 @@ require (
 	github.com/wsddn/go-ecdh v0.0.0-20161211032359-48726bab9208
 	github.com/xtaci/kcp-go v5.4.20+incompatible
 	go.dedis.ch/protobuf v1.0.11
-	golang.org/x/crypto v0.0.0-20201012173705-84dcc777aaee
-	golang.org/x/sync v0.0.0-20190423024810-112230192c58
-	golang.org/x/sys v0.30.0
-	golang.org/x/text v0.3.3
+	golang.org/x/crypto v0.59.0
+	golang.org/x/sync v0.25.0
+	golang.org/x/sys v0.50.0
+	golang.org/x/text v0.44.0
 	golang.org/x/time v0.0.0-20190308202827-9d24e82272b4
 	gopkg.in/natefinch/npipe.v2 v2.0.0-20160621034901-c1b8fa8bdcce
 	gopkg.in/olebedev/go-duktape.v3 v3.0.0-20200619000410-60c24ae608a6
@@ -83,6 +84,7 @@ require (
 	github.com/cespare/xxhash v1.1.0 // indirect
 	github.com/cespare/xxhash/v2 v2.1.1 // indirect
 	github.com/client9/misspell v0.3.4 // indirect
+	github.com/cloudflare/circl v1.6.3 // indirect
 	github.com/cncf/udpa/go v0.0.0-20191209042840-269d4d468f6f // indirect
 	github.com/cpuguy83/go-md2man/v2 v2.0.0-20190314233015-f79a8a8ca69d // indirect
 	github.com/dgrijalva/jwt-go v3.2.0+incompatible // indirect
@@ -98,7 +100,7 @@ require (
 	github.com/gogo/protobuf v1.1.1 // indirect
 	github.com/golang/glog v0.0.0-20160126235308-23def4e6c14b // indirect
 	github.com/golang/mock v1.1.1 // indirect
-	github.com/google/go-cmp v0.4.0 // indirect
+	github.com/google/go-cmp v0.6.0 // indirect
 	github.com/hpcloud/tail v1.0.0 // indirect
 	github.com/huin/goutil v0.0.0-20170803182201-1ca381bf3150 // indirect
 	github.com/jmespath/go-jmespath v0.0.0-20180206201540-c2b33e8439af // indirect
@@ -136,9 +138,9 @@ require (
 	go.dedis.ch/kyber/v3 v3.0.9 // indirect
 	golang.org/x/exp v0.0.0-20190121172915-509febef88a4 // indirect
 	golang.org/x/lint v0.0.0-20190313153728-d0100b6bd8b3 // indirect
-	golang.org/x/net v0.0.0-20201010224723-4f7140c49acb // indirect
+	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/oauth2 v0.0.0-20180821212333-d2e6202438be // indirect
-	golang.org/x/tools v0.0.0-20190524140312-2c0ae7006135 // indirect
+	golang.org/x/tools v0.52.0 // indirect
 	golang.org/x/xerrors v0.0.0-20191204190536-9bdfabe68543 // indirect
 	google.golang.org/appengine v1.4.0 // indirect
 	google.golang.org/genproto v0.0.0-20190819201941-24fa4b261c55 // indirect
@@ -154,7 +156,7 @@ require (
 )
 
 // Keep the legacy Azure SDK used by build/ci.go and the locally patched memsize.
-replace github.com/Azure/azure-storage-go => ./vendor/github.com/Azure/azure-storage-go
+replace github.com/Azure/azure-storage-go => ./third_party/azure-storage-go
 
 // The vendored memsize copy contains the Go 1.23+ runtime-linkname compatibility patch.
-replace github.com/fjl/memsize => ./vendor/github.com/fjl/memsize
+replace github.com/fjl/memsize => ./third_party/memsize

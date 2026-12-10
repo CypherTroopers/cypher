@@ -1,12 +1,54 @@
 package eth
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 	"time"
 
 	"github.com/cypherium/cypher/common"
+	"github.com/cypherium/cypher/core"
+	"github.com/cypherium/cypher/node"
+	"github.com/cypherium/cypher/params"
 )
+
+func TestNewRejectsIncompatiblePQFork(t *testing.T) {
+	nodeConfig := node.Config{Name: "pq-config-test", DataDir: t.TempDir()}
+	stack, err := node.New(&nodeConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+	config := *params.AllEthashProtocolChanges
+	config.ChainID = big.NewInt(16166)
+	config.GenCommittee = params.GenesisCommittee{0: {Public: "test-pubkey", CoinBase: "test-coinbase"}}
+	txGenesis := &core.Genesis{Config: &config, Difficulty: big.NewInt(1)}
+	keyGenesis := &core.GenesisKey{Config: &config, Difficulty: big.NewInt(1)}
+
+	db, err := stack.OpenDatabaseWithFreezer("chaindata", 0, 0, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, initErr := core.SetupGenesisKeyBlock(db, keyGenesis)
+	if initErr == nil {
+		_, _, initErr = core.SetupGenesisBlock(db, txGenesis)
+	}
+	closeErr := db.Close()
+	if initErr != nil || closeErr != nil {
+		t.Fatalf("prepare test database: init error %v, close error %v", initErr, closeErr)
+	}
+
+	proposed := config
+	proposed.PQBlock = big.NewInt(0)
+	txGenesis.Config = &proposed
+	serviceConfig := DefaultConfig
+	serviceConfig.ExternalIp = "127.0.0.1"
+	serviceConfig.Genesis = txGenesis
+	var compat *params.ConfigCompatError
+	if _, err := New(stack, &serviceConfig); !errors.As(err, &compat) || compat.What != "pqBlock" {
+		t.Fatalf("ethereum service error = %v, want pqBlock incompatibility", err)
+	}
+}
 
 func TestConsensusSyncStateReady(t *testing.T) {
 	hashA := common.HexToHash("0x01")

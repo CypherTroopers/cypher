@@ -268,6 +268,36 @@ func TestValidation(t *testing.T) {
 	}
 }
 
+func TestValidationAtKeyBlockFork(t *testing.T) {
+	const activation = 450000
+	config := &params.ChainConfig{
+		ChainID:                 big.NewInt(16166),
+		KeyBlockValidationBlock: big.NewInt(activation),
+	}
+	genesis := common.Hash{1}
+	for _, peer := range []struct {
+		local  uint64
+		remote uint64
+	}{
+		{activation, activation - 1},
+		{activation - 1, activation},
+		{activation, activation},
+		{activation + 1, activation},
+	} {
+		filter := newFilterForChain(config, genesis, func() uint64 { return peer.local })
+		id := newIDForChain(config, genesis, peer.remote)
+		if err := filter(id); err != nil {
+			t.Errorf("local head %d rejected peer at %d with the same fork schedule: %v", peer.local, peer.remote, err)
+		}
+	}
+	stale := *config
+	stale.KeyBlockValidationBlock = nil
+	filter := newFilterForChain(config, genesis, func() uint64 { return activation })
+	if err := filter(newIDForChain(&stale, genesis, activation-1)); err != ErrRemoteStale {
+		t.Errorf("local node at activation accepted a peer without the fork schedule: %v", err)
+	}
+}
+
 // Tests that IDs are properly RLP encoded (specifically important because we
 // use uint32 to store the hash, but we need to encode it as [4]byte).
 func TestEncoding(t *testing.T) {
@@ -293,7 +323,7 @@ func TestEncoding(t *testing.T) {
 
 func TestCypheriumMainnetLegacyWireID(t *testing.T) {
 	want := ID{Hash: checksumToBytes(0x5705bf8f), Next: 0}
-	for _, head := range []uint64{0, 182529, 182530, 341814} {
+	for _, head := range []uint64{0, 182529, 182530, 341814, 389999, 390000, 390001} {
 		if have := newIDForChain(params.MainnetChainConfig, params.MainnetGenesisHash, head); have != want {
 			t.Fatalf("head %d: fork ID mismatch: have %x, want %x", head, have, want)
 		}
@@ -303,7 +333,7 @@ func TestCypheriumMainnetLegacyWireID(t *testing.T) {
 		t.Fatalf("legacy mainnet fork ID rejected: %v", err)
 	}
 	real := newID(params.MainnetChainConfig, params.MainnetGenesisHash, 341814)
-	wantReal := ID{Hash: checksumToBytes(0x14482c7b), Next: 0}
+	wantReal := ID{Hash: checksumToBytes(0x14482c7b), Next: 390000}
 	if real != wantReal {
 		t.Fatalf("reconstructed mainnet fork ID mismatch: have %x, want %x", real, wantReal)
 	}
@@ -325,5 +355,44 @@ func TestCypheriumMainnetLegacyWireID(t *testing.T) {
 	otherChain.ChainID = big.NewInt(16167)
 	if have := newIDForChain(&otherChain, params.MainnetGenesisHash, 0); have.Next != 182530 {
 		t.Fatalf("legacy override leaked to another chain ID: next fork have %d, want 182530", have.Next)
+	}
+}
+
+func TestPQForkIDs(t *testing.T) {
+	config := *params.MainnetChainConfig
+	config.PQBlock = big.NewInt(450000)
+	config.PQKeyRegistrationBlock = big.NewInt(450000)
+	config.PQConsensusBlock = big.NewInt(460000)
+	config.PQTxBlock = big.NewInt(470000)
+	config.PQDefaultBlock = big.NewInt(480000)
+
+	wantLegacy := ID{Hash: checksumToBytes(0x5705bf8f)}
+	for _, head := range []uint64{449999, 450000, 450001, 480000} {
+		if got := newIDForChain(&config, params.MainnetGenesisHash, head); got != wantLegacy {
+			t.Errorf("mainnet fork ID at %d = %v, want %v", head, got, wantLegacy)
+		}
+		if err := newFilterForChain(&config, params.MainnetGenesisHash, func() uint64 { return head })(wantLegacy); err != nil {
+			t.Errorf("mainnet fork ID rejected at %d: %v", head, err)
+		}
+	}
+
+	// A separate genesis on the same chain ID advertises the scheduled forks.
+	genesis := params.MainnetGenesisHash
+	genesis[31] ^= 1
+	previous := newIDForChain(&config, genesis, 449999)
+	for _, tt := range []struct{ fork, next uint64 }{
+		{450000, 460000}, {460000, 470000}, {470000, 480000}, {480000, 0},
+	} {
+		if previous.Next != tt.fork {
+			t.Errorf("next fork = %d, want %d", previous.Next, tt.fork)
+		}
+		current := newIDForChain(&config, genesis, tt.fork)
+		if current.Hash == previous.Hash || current.Next != tt.next {
+			t.Errorf("fork ID at %d = %v, want changed hash and next %d", tt.fork, current, tt.next)
+		}
+		if err := newFilterForChain(&config, genesis, func() uint64 { return tt.fork })(previous); err != nil {
+			t.Errorf("peer before fork %d rejected: %v", tt.fork, err)
+		}
+		previous = current
 	}
 }

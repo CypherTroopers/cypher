@@ -154,6 +154,11 @@ web3._extend({
 	property: 'admin',
 	methods: [
 		new web3._extend.Method({
+			name: 'preparePQPeer',
+			call: 'admin_preparePQPeer',
+			params: 0
+		}),
+		new web3._extend.Method({
 			name: 'addPeer',
 			call: 'admin_addPeer',
 			params: 1
@@ -635,6 +640,17 @@ web3._extend({
 		new web3._extend.Method({
 			name: 'stop',
 			call: 'miner_stop'
+		}),
+		new web3._extend.Method({
+			name: 'validatorPQProof',
+			call: 'miner_validatorPQProof',
+			params: 2,
+			inputFormatter: [web3._extend.formatters.inputAddressFormatter, null]
+		}),
+		new web3._extend.Method({
+			name: 'stagePQKeys',
+			call: 'miner_stagePQKeys',
+			params: 1
 		}),
 		new web3._extend.Method({
 			name: 'setEtherbase',

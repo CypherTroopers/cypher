@@ -22,8 +22,10 @@ package keystore
 
 import (
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	crand "crypto/rand"
 	"errors"
+	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -38,13 +40,17 @@ import (
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/event"
 	"github.com/cypherium/cypher/log"
-	"golang.org/x/crypto/ed25519"
+	"github.com/prometheus/tsdb/fileutil"
 )
 
 var (
 	ErrLocked  = accounts.NewAuthNeededError("password or unlock")
 	ErrNoMatch = errors.New("no key for given address or file")
 	ErrDecrypt = errors.New("could not decrypt key with given password")
+
+	// ErrNoMLDSAKey means that the validator has yet to generate a PQ key.
+	ErrNoMLDSAKey             = errors.New("validator account has no ML-DSA-44 key")
+	errMLDSARequiresValidator = errors.New("ML-DSA-44 requires an Ed25519 validator account")
 
 	// ErrAccountAlreadyExists is returned if an account attempted to import is
 	// already present in the keystore.
@@ -240,16 +246,20 @@ func (ks *KeyStore) Accounts() []accounts.Account {
 // Delete deletes the key matched by account if the passphrase is correct.
 // If the account contains no filename, the address must match a unique key.
 func (ks *KeyStore) Delete(a accounts.Account, passphrase string) error {
-	// Decrypting the key isn't really necessary, but we do
-	// it anyway to check the password and zero out the key
-	// immediately afterwards.
-	a, key, err := ks.getDecryptedKey(a, passphrase)
-	if key != nil {
-		zeroKey(key.PrivateKey)
-	}
+	a, lock, err := ks.lockKeyFile(a)
 	if err != nil {
 		return err
 	}
+	defer lock.Release()
+
+	// Decrypting the key isn't really necessary, but we do
+	// it anyway to check the password and zero out the key
+	// immediately afterwards.
+	key, err := ks.storage.GetKey(a.Address, a.URL.Path, passphrase)
+	if err != nil {
+		return err
+	}
+	key.clearPrivateKeys()
 	// The order is crucial here. The key is dropped from the
 	// cache after the file is gone so that a reload happening in
 	// between won't insert it into the cache again.
@@ -302,7 +312,7 @@ func (ks *KeyStore) SignHashWithPassphrase(a accounts.Account, passphrase string
 	if err != nil {
 		return nil, err
 	}
-	defer zeroKey(key.PrivateKey)
+	defer key.clearPrivateKeys()
 	return crypto.Sign(hash, key.PrivateKey)
 }
 
@@ -313,7 +323,7 @@ func (ks *KeyStore) SignTxWithPassphrase(a accounts.Account, passphrase string, 
 	if err != nil {
 		return nil, err
 	}
-	defer zeroKey(key.PrivateKey)
+	defer key.clearPrivateKeys()
 	// Depending on the presence of the chain ID, sign with EIP155 or homestead
 	if chainID != nil {
 		return types.SignTx(tx, types.NewEIP155Signer(chainID), key.PrivateKey)
@@ -350,6 +360,8 @@ func (ks *KeyStore) TimedUnlock(a accounts.Account, passphrase string, timeout t
 	if err != nil {
 		return err
 	}
+	clear(key.MLDSASeed)
+	key.MLDSASeed = nil
 
 	pubKey, _, _ := crypto.EDDSAToBLS(key.PrivateKey25519)
 	log.Info("Unlock", "address", a.Address, "public key", common.HexString(pubKey))
@@ -393,6 +405,21 @@ func (ks *KeyStore) getDecryptedKey(a accounts.Account, auth string) (accounts.A
 	}
 	key, err := ks.storage.GetKey(a.Address, a.URL.Path, auth)
 	return a, key, err
+}
+
+// lockKeyFile serializes read-modify-write operations across processes. The
+// hidden lock stays in place so every writer locks the same inode.
+func (ks *KeyStore) lockKeyFile(a accounts.Account) (accounts.Account, fileutil.Releaser, error) {
+	a, err := ks.Find(a)
+	if err != nil {
+		return a, nil, err
+	}
+	lockPath := filepath.Join(filepath.Dir(a.URL.Path), "."+a.Address.Hex()+".lock")
+	lock, _, err := fileutil.Flock(lockPath)
+	if err != nil {
+		return a, nil, fmt.Errorf("lock keystore account %s: %w", a.Address.Hex(), err)
+	}
+	return a, lock, nil
 }
 
 func (ks *KeyStore) expire(addr common.Address, u *unlocked, timeout time.Duration) {
@@ -449,6 +476,7 @@ func (ks *KeyStore) Export(a accounts.Account, passphrase, newPassphrase string)
 	if err != nil {
 		return nil, err
 	}
+	defer key.clearPrivateKeys()
 	var N, P int
 	if store, ok := ks.storage.(*keyStorePassphrase); ok {
 		N, P = store.scryptN, store.scryptP
@@ -461,12 +489,10 @@ func (ks *KeyStore) Export(a accounts.Account, passphrase, newPassphrase string)
 // Import stores the given encrypted JSON key into the key directory.
 func (ks *KeyStore) Import(keyJSON []byte, passphrase, newPassphrase string) (accounts.Account, error) {
 	key, err := DecryptKey(keyJSON, passphrase)
-	if key != nil && key.PrivateKey != nil {
-		defer zeroKey(key.PrivateKey)
-	}
 	if err != nil {
 		return accounts.Account{}, err
 	}
+	defer key.clearPrivateKeys()
 	ks.importMu.Lock()
 	defer ks.importMu.Unlock()
 
@@ -504,10 +530,17 @@ func (ks *KeyStore) importKey(key *Key, passphrase string) (accounts.Account, er
 
 // Update changes the passphrase of an existing account.
 func (ks *KeyStore) Update(a accounts.Account, passphrase, newPassphrase string) error {
-	a, key, err := ks.getDecryptedKey(a, passphrase)
+	a, lock, err := ks.lockKeyFile(a)
 	if err != nil {
 		return err
 	}
+	defer lock.Release()
+
+	key, err := ks.storage.GetKey(a.Address, a.URL.Path, passphrase)
+	if err != nil {
+		return err
+	}
+	defer key.clearPrivateKeys()
 	return ks.storage.StoreKey(a.URL.Path, key, newPassphrase)
 }
 
@@ -534,6 +567,12 @@ func zeroKey(k *ecdsa.PrivateKey) {
 	}
 }
 
+func (k *Key) clearPrivateKeys() {
+	zeroKey(k.PrivateKey)
+	clear(k.PrivateKey25519)
+	clear(k.MLDSASeed)
+}
+
 //--ed25519--------------------------------------------------------------------------
 
 func (ks *KeyStore) GetKeyPair(account accounts.Account, passphrase string) ([]byte, []byte, error) {
@@ -541,18 +580,69 @@ func (ks *KeyStore) GetKeyPair(account accounts.Account, passphrase string) ([]b
 	if err != nil {
 		return nil, nil, err
 	}
+	defer key.clearPrivateKeys()
 	if key.PrivateKey25519 == nil {
 		return nil, nil, errors.New("the account can not decrypted by ed25519")
 
 	}
-	defer zeroKey25519(key.PrivateKey25519)
 
 	pubKey, priKey, err := crypto.EDDSAToBLS(key.PrivateKey25519)
 	return pubKey, priKey, err
 }
 
-func zeroKey25519(k ed25519.PrivateKey) {
-	for i := range k {
-		k[i] = 0
+// GenerateMLDSAKey attaches an independently generated ML-DSA-44 key to a
+// validator's encrypted key file, or returns the public key already present.
+func (ks *KeyStore) GenerateMLDSAKey(account accounts.Account, passphrase string) (*mldsa.PublicKey, error) {
+	store, ok := ks.storage.(*keyStorePassphrase)
+	if !ok {
+		return nil, errMLDSAEncryptedStorage
 	}
+	account, lock, err := ks.lockKeyFile(account)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Release()
+
+	keyjson, err := os.ReadFile(account.URL.Path)
+	if err != nil {
+		return nil, err
+	}
+	key, err := decryptKeyForAddress(keyjson, passphrase, account.Address)
+	if err != nil {
+		return nil, err
+	}
+	defer key.clearPrivateKeys()
+	if key.PrivateKey25519 == nil {
+		return nil, errMLDSARequiresValidator
+	}
+	if len(key.MLDSASeed) != 0 {
+		pq, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), key.MLDSASeed)
+		if err != nil {
+			return nil, err
+		}
+		return pq.PublicKey(), nil
+	}
+	pq, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		return nil, err
+	}
+	key.MLDSASeed = pq.Bytes()
+	if err := store.storeMLDSASeed(account.URL.Path, key, keyjson, passphrase); err != nil {
+		return nil, err
+	}
+	return pq.PublicKey(), nil
+}
+
+// GetMLDSAKey loads the validator's ML-DSA-44 private key from disk. The
+// returned key is intended for the caller's signing lifecycle.
+func (ks *KeyStore) GetMLDSAKey(account accounts.Account, passphrase string) (*mldsa.PrivateKey, error) {
+	_, key, err := ks.getDecryptedKey(account, passphrase)
+	if err != nil {
+		return nil, err
+	}
+	defer key.clearPrivateKeys()
+	if len(key.MLDSASeed) == 0 {
+		return nil, ErrNoMLDSAKey
+	}
+	return mldsa.NewPrivateKey(mldsa.MLDSA44(), key.MLDSASeed)
 }

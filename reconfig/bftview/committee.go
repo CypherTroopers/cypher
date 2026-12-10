@@ -19,7 +19,6 @@ package bftview
 
 import (
 	"bytes"
-	"encoding/hex"
 	"errors"
 	"strings"
 	"sync"
@@ -254,15 +253,10 @@ func IamLeader(leaderIndex uint) bool {
 		return false
 	}
 	committee := GetCurrentMember()
-	if committee == nil {
+	if committee == nil || leaderIndex >= uint(len(committee.List)) || committee.List[leaderIndex] == nil {
 		return false
 	}
-
-	sLeader := committee.List[leaderIndex].Public
-	if sLeader == myPubKey {
-		return true
-	}
-	return false
+	return sameBLSKey(committee.List[leaderIndex].Public, myPubKey)
 }
 
 // return the member's index in current committee
@@ -284,7 +278,7 @@ func IamMember() int {
 	}
 	list := m_config.keyblockchain.CurrentCommittee()
 	for i, r := range list {
-		if r.Public == myPubKey {
+		if sameBLSKey(r.Public, myPubKey) {
 			m_config.currentMember.Store(&currentMemberInfo{kNumber: kNumber, hash: m_config.keyblockchain.CurrentBlock().Hash(), mIndex: i})
 			return i
 		}
@@ -299,7 +293,7 @@ func IamMemberByNumber(kNumber uint64, hash common.Hash) bool {
 	}
 	myPubKey := GetServerInfo(PublicKey)
 	for _, r := range c.List {
-		if r.Public == myPubKey {
+		if sameBLSKey(r.Public, myPubKey) {
 			return true
 		}
 	}
@@ -321,9 +315,12 @@ func GetMemberIndex(pubKey string) int { //==0 is leader
 
 func (committee *Committee) Get(key string, findType ServerInfoType) (*common.Cnode, int) {
 	for i, r := range committee.List {
+		if r == nil {
+			continue
+		}
 		switch findType {
 		case PublicKey:
-			if r.Public == key {
+			if sameBLSKey(r.Public, key) {
 				return r, i
 			}
 		case Address:
@@ -392,8 +389,11 @@ func (committee *Committee) Add(r *common.Cnode, leaderIndex int, outAddress str
 	leader := committee.List[leaderIndex]
 	list0 := committee.List[0]
 	if r != nil { //pow
+		if committee.HasPQPublicKey(r.Public) {
+			return nil
+		}
 		for i := 0; i < n; i++ {
-			if committee.List[i].Public == r.Public {
+			if sameBLSKey(committee.List[i].Public, r.Public) {
 				return nil
 			}
 		}
@@ -499,7 +499,7 @@ func (committee *Committee) HasIP() bool {
 	list := committee.List
 	n := len(list)
 	for i := n - 1; i >= 0; i-- {
-		if list[i].Address == "" {
+		if list[i] == nil || list[i].Address == "" {
 			return false
 		}
 	}
@@ -532,29 +532,48 @@ func GetCommittee(newNode *common.Cnode, keyblock *types.KeyBlock, needIp bool) 
 		return nil, nil
 	}
 	parentKeyBlock := m_config.keyblockchain.GetBlockByHash(keyblock.ParentHash())
+	if parentKeyBlock == nil {
+		return nil, nil
+	}
 	parentMb := LoadMember(parentKeyBlock.NumberU64(), parentKeyBlock.Hash(), needIp)
 	if parentMb == nil {
 		//log.Error("GetCommittee", "parent Roster or list is nil keyNumber", parentKeyBlock.NumberU64())
 		return nil, nil
 	}
 
-	_, index := parentMb.Get(keyblock.LeaderPubKey(), PublicKey)
+	return parentMb.Derive(keyblock, newNode)
+}
+
+// Derive reconstructs the committee committed by a key block using its parent committee.
+// The incoming member's address can be omitted because Committee.RlpHash does not include it.
+func (committee *Committee) Derive(keyblock *types.KeyBlock, newNode *common.Cnode) (next *Committee, outgoing *common.Cnode) {
+	if keyblock.BlockType() == types.PQKeyRegistration {
+		next, _ := committee.PQRegistrationCommittee(keyblock, nil)
+		return next, nil
+	}
+	_, index := committee.Get(keyblock.LeaderPubKey(), PublicKey)
 	if index < 0 {
-		log.Error("GetCommittee", "can't found the leader publickey", keyblock.LeaderPubKey())
+		log.Error("GetCommittee", "can't found the leader publickey", keyblock.LeaderPubKey(), "key block", keyblock.NumberU64())
+		return nil, nil
+	}
+	if keyblock.HasNewNode() && newNode == nil {
+		log.Error("GetCommittee", "PowReconfig or PacePowReconfig should have new node", "", "key block", keyblock.NumberU64())
 		return nil, nil
 	}
 	if keyblock.HasNewNode() {
-		if newNode == nil {
-			log.Error("GetCommittee", "PowReconfig or PacePowReconfig should have new node", "")
+		memberKey, err := CandidateMemberKey(keyblock.InPubKey())
+		if err != nil {
 			return nil, nil
 		}
-		mb = parentMb.Copy()
-		outer = mb.Add(newNode, int(index), keyblock.OutAddress(1))
+		incoming := *newNode
+		incoming.Public = memberKey
+		newNode = &incoming
 	} else {
-		mb = parentMb.Copy()
-		outer = mb.Add(nil, int(index), keyblock.OutAddress(1))
+		newNode = nil
 	}
-	return mb, outer
+	next = committee.Copy()
+	outgoing = next.Add(newNode, index, keyblock.OutAddress(1))
+	return next, outgoing
 }
 
 func GetNodeID(addr string, pub string) string {
@@ -562,7 +581,10 @@ func GetNodeID(addr string, pub string) string {
 }
 
 func StrToBlsPubKey(s string) *bls.PublicKey {
-	h, _ := hex.DecodeString(s)
+	h, _, err := ParseMemberKey(s)
+	if err != nil {
+		return nil
+	}
 	return bls.GetPublicKey(h)
 	//p := new(bls.PublicKey)
 	//p.DeserializeHexStr(s)

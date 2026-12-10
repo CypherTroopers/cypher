@@ -70,10 +70,11 @@ func New(eth Backend, config *params.ChainConfig, mux *event.TypeMux, engine con
 	return miner
 }
 
-func (self *Miner) Start(pubKey ed25519.PublicKey, eb common.Address) {
+func (self *Miner) Start(pubKey ed25519.PublicKey, eb common.Address, pqProof, pqOnlyProof string) {
 
 	self.SetPubKey(pubKey)
 	self.SetCoinbase(eb)
+	self.worker.setPQProofs(pqProof, pqOnlyProof)
 	log.Info("Miner) Start", "coinBase", eb, "pubKey", pubKey)
 	self.worker.setShouldStart(true)
 	log.Info("Ready to start pow work")

@@ -52,6 +52,7 @@ type Key struct {
 	// privkey in this struct is always in plaintext
 	PrivateKey      *ecdsa.PrivateKey
 	PrivateKey25519 ed25519.PrivateKey
+	MLDSASeed       []byte `json:"-"` // optional ML-DSA-44 seed for a validator
 }
 
 type keyStore interface {
@@ -71,10 +72,11 @@ type plainKeyJSON struct {
 }
 
 type encryptedKeyJSONV3 struct {
-	Address string     `json:"address"`
-	Crypto  CryptoJSON `json:"crypto"`
-	Id      string     `json:"id"`
-	Version int        `json:"version"`
+	Address     string           `json:"address"`
+	Crypto      CryptoJSON       `json:"crypto"`
+	Id          string           `json:"id"`
+	Version     int              `json:"version"`
+	MLDSACrypto *mldsaCryptoJSON `json:"mldsacrypto,omitempty"`
 }
 
 type encryptedKeyJSONV1 struct {
@@ -98,6 +100,9 @@ type cipherparamsJSON struct {
 }
 
 func (k *Key) MarshalJSON() (j []byte, err error) {
+	if len(k.MLDSASeed) != 0 {
+		return nil, errMLDSAEncryptedStorage
+	}
 	jStruct := plainKeyJSON{
 		hex.EncodeToString(k.Address[:]),
 		hex.EncodeToString(crypto.FromECDSA(k.PrivateKey)),
@@ -238,7 +243,15 @@ func writeTemporaryKeyFile(file string, content []byte) (string, error) {
 		os.Remove(f.Name())
 		return "", err
 	}
-	f.Close()
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
 	return f.Name(), nil
 }
 

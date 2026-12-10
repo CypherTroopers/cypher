@@ -19,6 +19,8 @@ package p2p
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/mldsa"
+	"crypto/mlkem"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -31,13 +33,132 @@ import (
 	"testing"
 	"time"
 
-	"github.com/davecgh/go-spew/spew"
+	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/crypto/ecies"
+	"github.com/cypherium/cypher/p2p/enode"
 	"github.com/cypherium/cypher/p2p/simulations/pipes"
 	"github.com/cypherium/cypher/rlp"
+	"github.com/davecgh/go-spew/spew"
 	"golang.org/x/crypto/sha3"
 )
+
+func testPQTransportConfig(t *testing.T, domain common.Hash) *PQTransportConfig {
+	t.Helper()
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &PQTransportConfig{Key: key, Domain: domain}
+}
+
+func TestPQTransportIdentity(t *testing.T) {
+	domain := common.Hash{1}
+	alice := testPQTransportConfig(t, domain)
+	bob := testPQTransportConfig(t, domain)
+	carol := testPQTransportConfig(t, common.Hash{2})
+	for _, tt := range []struct {
+		name        string
+		server      *PQTransportConfig
+		expected    *PQTransportConfig
+		shouldMatch bool
+	}{
+		{"matched identity", bob, bob, true},
+		{"wrong identity", bob, carol, false},
+		{"wrong network", carol, carol, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clientTLS, err := alice.tlsConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			serverTLS, err := tt.server.tlsConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			defer serverConn.Close()
+			client := newRLPX(clientConn, true).(*rlpx)
+			server := newRLPX(serverConn, true).(*rlpx)
+			var serverID enode.ID
+			serverResult := make(chan error, 1)
+			go func() {
+				var err error
+				serverID, err = server.doPQEncHandshake(serverTLS, nil)
+				serverResult <- err
+			}()
+			expectedID := PQNodeID(tt.expected.Key.PublicKey())
+			dial := enode.NewPQEndpoint(expectedID, net.IPv4(127, 0, 0, 1), 30303)
+			remote, err := client.doPQEncHandshake(clientTLS, dial)
+			serverErr := <-serverResult
+			if !tt.shouldMatch {
+				if err == nil {
+					t.Fatal("accepted a peer from the wrong identity or network")
+				}
+				return
+			}
+			if err != nil || serverErr != nil || remote != expectedID || serverID != PQNodeID(alice.Key.PublicKey()) {
+				t.Fatalf("authenticated transport: identifiers %v %v, errors %v %v", remote, serverID, err, serverErr)
+			}
+			go func() { serverResult <- Send(server, 0x10, []byte{1, 2, 3}) }()
+			msg, err := client.ReadMsg()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var received []byte
+			if err := msg.Decode(&received); err != nil || msg.Code != 0x10 || !bytes.Equal(received, []byte{1, 2, 3}) {
+				t.Fatalf("authenticated frame: bytes %v, error %v", received, err)
+			}
+			if err := <-serverResult; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestPQAuthenticatedPeerDiscovery(t *testing.T) {
+	start := func() *Server {
+		server := &Server{Config: Config{
+			MaxPeers: 9, ListenAddr: "127.0.0.1:0", PQTransport: testPQTransportConfig(t, common.Hash{1}),
+		}}
+		if err := server.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(server.Stop)
+		return server
+	}
+	seed, discovered := start(), start()
+	seed.AddPeer(discovered.Self())
+	wait := func(ready func() bool) {
+		for end := time.Now().Add(8 * time.Second); time.Now().Before(end); {
+			if ready() {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatal("PQ peer discovery timed out")
+	}
+	wait(func() bool {
+		seed.pqDiscovery.mu.Lock()
+		defer seed.pqDiscovery.mu.Unlock()
+		return seed.pqDiscovery.direct[discovered.Self().ID()].Port != 0
+	})
+	newPeer := start()
+	parsed, err := enode.Parse(enode.ValidSchemes, seed.Self().String())
+	if err != nil || !parsed.IsPQEndpoint() || parsed.ID() != seed.Self().ID() {
+		t.Fatalf("could not parse PQ bootstrap endpoint: %v", err)
+	}
+	newPeer.AddPeer(parsed)
+	wait(func() bool {
+		for _, peer := range newPeer.Peers() {
+			if peer.ID() == discovered.Self().ID() {
+				return true
+			}
+		}
+		return false
+	})
+}
 
 func TestSharedSecret(t *testing.T) {
 	prv0, _ := crypto.GenerateKey() // = ecdsa.GenerateKey(crypto.S256(), rand.Reader)
@@ -88,7 +209,7 @@ func testEncHandshake(token []byte) error {
 		prv0, _  = crypto.GenerateKey()
 		prv1, _  = crypto.GenerateKey()
 		fd0, fd1 = net.Pipe()
-		c0, c1   = newRLPX(fd0).(*rlpx), newRLPX(fd1).(*rlpx)
+		c0, c1   = newRLPX(fd0, false).(*rlpx), newRLPX(fd1, false).(*rlpx)
 		output   = make(chan result)
 	)
 
@@ -144,6 +265,119 @@ func testEncHandshake(token []byte) error {
 	return nil
 }
 
+func TestRLPXHybridHandshake(t *testing.T) {
+	for _, mode := range []struct {
+		name     string
+		required bool
+	}{
+		{name: "default"},
+		{name: "strict", required: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			keyA, err := crypto.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			keyB, err := crypto.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, b := net.Pipe()
+			defer a.Close()
+			defer b.Close()
+			a.SetDeadline(time.Now().Add(handshakeTimeout))
+			b.SetDeadline(time.Now().Add(handshakeTimeout))
+
+			type result struct {
+				sec secrets
+				err error
+			}
+			receiver := make(chan result, 1)
+			go func() {
+				sec, err := receiverEncHandshake(b, keyB, mode.required)
+				receiver <- result{sec, err}
+			}()
+			secA, err := initiatorEncHandshake(a, keyA, &keyB.PublicKey, mode.required)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := <-receiver
+			if res.err != nil {
+				t.Fatal(res.err)
+			}
+			secB := res.sec
+			if !secA.hybrid || !secB.hybrid {
+				t.Fatal("both peers must negotiate ML-KEM-768")
+			}
+			if !bytes.Equal(secA.AES, secB.AES) || !bytes.Equal(secA.MAC, secB.MAC) {
+				t.Fatal("hybrid handshake derived different keys on the two peers")
+			}
+			if !secA.Remote.ExportECDSA().Equal(&keyB.PublicKey) || !secB.Remote.ExportECDSA().Equal(&keyA.PublicKey) {
+				t.Fatal("hybrid handshake authenticated the wrong peers")
+			}
+			rwA, rwB := newRLPXFrameRW(a, secA), newRLPXFrameRW(b, secB)
+			payload := []byte("hybrid frame")
+			for _, direction := range []struct{ from, to *rlpxFrameRW }{{rwA, rwB}, {rwB, rwA}} {
+				written := make(chan error, 1)
+				go func() { written <- Send(direction.from, 0x10, payload) }()
+				msg, err := direction.to.ReadMsg()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got []byte
+				if err := msg.Decode(&got); err != nil || msg.Code != 0x10 || !bytes.Equal(got, payload) {
+					t.Fatalf("read framed message code=%d payload=%q err=%v", msg.Code, got, err)
+				}
+				if err := <-written; err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestRLPXPQExtension(t *testing.T) {
+	size := mlkem.EncapsulationKeySize768
+	data := bytes.Repeat([]byte{0x42}, size)
+	encode := func(fields ...interface{}) rlp.RawValue {
+		t.Helper()
+		item, err := rlp.EncodeToBytes(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
+	valid, err := encodePQExtension(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown := encode("other", uint(1), uint(1), data)
+	future := encode("cph-pq", uint(2), []byte("new format"))
+	futureKEM := encode("cph-pq", uint(1), uint(2))
+	for _, tt := range []struct {
+		name string
+		tail []rlp.RawValue
+		want []byte
+		err  error
+	}{
+		{name: "absent"},
+		{name: "unknown", tail: []rlp.RawValue{encode(uint(1)), unknown, future, futureKEM}},
+		{name: "supported after unknown", tail: []rlp.RawValue{unknown, future, futureKEM, valid}, want: data},
+		{name: "duplicate", tail: []rlp.RawValue{valid, valid}, err: errInvalidPQExtension},
+		{name: "short", tail: []rlp.RawValue{encode("cph-pq", uint(1), uint(1), data[:size-1])}, err: errInvalidPQExtension},
+		{name: "extra field", tail: []rlp.RawValue{encode("cph-pq", uint(1), uint(1), data, uint(1))}, err: errInvalidPQExtension},
+		{name: "missing version", tail: []rlp.RawValue{encode("cph-pq")}, err: errInvalidPQExtension},
+		{name: "missing payload", tail: []rlp.RawValue{encode("cph-pq", uint(1), uint(1))}, err: errInvalidPQExtension},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := readPQExtension(tt.tail, size)
+			if !bytes.Equal(got, tt.want) || !errors.Is(err, tt.err) {
+				t.Fatalf("readPQExtension returned %d bytes, err=%v, want %d bytes, err=%v", len(got), err, len(tt.want), tt.err)
+			}
+		})
+	}
+}
+
 func TestProtocolHandshake(t *testing.T) {
 	var (
 		prv0, _ = crypto.GenerateKey()
@@ -166,7 +400,7 @@ func TestProtocolHandshake(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		defer fd0.Close()
-		rlpx := newRLPX(fd0)
+		rlpx := newRLPX(fd0, false)
 		rpubkey, err := rlpx.doEncHandshake(prv0, &prv1.PublicKey)
 		if err != nil {
 			t.Errorf("dial side enc handshake failed: %v", err)
@@ -192,7 +426,7 @@ func TestProtocolHandshake(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		defer fd1.Close()
-		rlpx := newRLPX(fd1)
+		rlpx := newRLPX(fd1, false)
 		rpubkey, err := rlpx.doEncHandshake(prv1, nil)
 		if err != nil {
 			t.Errorf("listen side enc handshake failed: %v", err)
@@ -257,7 +491,7 @@ func TestProtocolHandshakeErrors(t *testing.T) {
 	for i, test := range tests {
 		p1, p2 := MsgPipe()
 		go Send(p1, test.code, test.msg)
-		_, err := readProtocolHandshake(p2)
+		_, err := readProtocolHandshake(p2, pubLen)
 		if !reflect.DeepEqual(err, test.err) {
 			t.Errorf("test %d: error mismatch: got %q, want %q", i, err, test.err)
 		}
@@ -596,5 +830,92 @@ func TestHandshakeForwardCompatibility(t *testing.T) {
 	fooIngressHash := derived.IngressMAC.Sum(nil)
 	if !bytes.Equal(fooIngressHash, wantFooIngressHash) {
 		t.Errorf("ingress-mac('foo') mismatch:\ngot %x\nwant %x", fooIngressHash, wantFooIngressHash)
+	}
+
+	t.Run("hybrid KDF", func(t *testing.T) {
+		hybrid := *hs
+		hybrid.pqShared = bytes.Repeat([]byte{0x42}, mlkem.SharedKeySize)
+		first, err := hybrid.secrets(authCiphertext, authRespCiphertext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hybrid.pqShared[0] ^= 1
+		second, err := hybrid.secrets(authCiphertext, authRespCiphertext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !first.hybrid || !second.hybrid ||
+			bytes.Equal(first.AES, derived.AES) || bytes.Equal(first.MAC, derived.MAC) ||
+			bytes.Equal(first.AES, second.AES) || bytes.Equal(first.MAC, second.MAC) {
+			t.Fatal("ML-KEM must contribute to both derived keys")
+		}
+		changedAuth := bytes.Clone(authCiphertext)
+		changedAuth[len(changedAuth)-1] ^= 1
+		changed, err := hybrid.secrets(changedAuth, authRespCiphertext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Equal(second.IngressMAC.Sum(nil), changed.IngressMAC.Sum(nil)) {
+			t.Fatal("hybrid ingress MAC must bind the encrypted auth packet")
+		}
+	})
+
+	t.Run("legacy response", func(t *testing.T) {
+		for _, required := range []bool{false, true} {
+			conn := struct {
+				io.Reader
+				io.Writer
+			}{bytes.NewReader(authRespCiphertext), io.Discard}
+			sec, err := initiatorEncHandshake(conn, keyA, &keyB.PublicKey, required)
+			checkLegacyRLPXResult(t, "initiator", required, sec, err)
+		}
+	})
+	t.Run("legacy initiator", func(t *testing.T) {
+		for _, test := range eip8HandshakeAuthTests[:2] {
+			for _, required := range []bool{false, true} {
+				var response bytes.Buffer
+				conn := struct {
+					io.Reader
+					io.Writer
+				}{bytes.NewReader(unhex(test.input)), &response}
+				sec, err := receiverEncHandshake(conn, keyB, required)
+				checkLegacyRLPXResult(t, "responder", required, sec, err)
+				if !required && test.isPlain && response.Len() != encAuthRespLen {
+					t.Fatalf("pre-EIP-8 peer received %d bytes, want %d", response.Len(), encAuthRespLen)
+				}
+			}
+		}
+	})
+
+	t.Run("invalid encapsulation key", func(t *testing.T) {
+		offer, err := encodePQExtension(bytes.Repeat([]byte{0xff}, mlkem.EncapsulationKeySize768))
+		if err != nil {
+			t.Fatal(err)
+		}
+		auth := makeAuth(eip8HandshakeAuthTests[1])
+		auth.Rest = append(auth.Rest, offer)
+		packet, err := sealEIP8(auth, &encHandshake{remote: ecies.ImportECDSAPublic(&keyB.PublicKey)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var response bytes.Buffer
+		conn := struct {
+			io.Reader
+			io.Writer
+		}{bytes.NewReader(packet), &response}
+		if _, err := receiverEncHandshake(conn, keyB, false); !errors.Is(err, errInvalidPQExtension) || response.Len() != 0 {
+			t.Fatalf("invalid key: err=%v, response bytes=%d", err, response.Len())
+		}
+	})
+}
+
+func checkLegacyRLPXResult(t *testing.T, side string, required bool, sec secrets, err error) {
+	t.Helper()
+	if required {
+		if !errors.Is(err, errPQRequired) {
+			t.Fatalf("%s strict handshake error=%v, want %v", side, err, errPQRequired)
+		}
+	} else if err != nil || sec.hybrid {
+		t.Fatalf("%s compatibility handshake returned hybrid=%t, err=%v", side, sec.hybrid, err)
 	}
 }

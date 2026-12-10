@@ -84,13 +84,12 @@ var (
 // dialer creates outbound connections and submits them into Server.
 // Two types of peer connections can be created:
 //
-//  - static dials are pre-configured connections. The dialer attempts
-//    keep these nodes connected at all times.
+//   - static dials are pre-configured connections. The dialer attempts
+//     keep these nodes connected at all times.
 //
-//  - dynamic dials are created from node discovery results. The dialer
-//    continuously reads candidate nodes from its input iterator and attempts
-//    to create peer connections to nodes arriving through the iterator.
-//
+//   - dynamic dials are created from node discovery results. The dialer
+//     continuously reads candidate nodes from its input iterator and attempts
+//     to create peer connections to nodes arriving through the iterator.
 type dialScheduler struct {
 	dialConfig
 	setupFunc   dialSetupFunc
@@ -103,6 +102,7 @@ type dialScheduler struct {
 	remStaticCh chan *enode.Node
 	addPeerCh   chan *conn
 	remPeerCh   chan *conn
+	recheckCh   chan struct{}
 
 	// Everything below here belongs to loop and
 	// should only be accessed by code on the loop goroutine.
@@ -139,6 +139,7 @@ type dialConfig struct {
 	log            log.Logger
 	clock          mclock.Clock
 	rand           *mrand.Rand
+	checkNode      func(*enode.Node) error // current transport and identity policy
 }
 
 func (cfg dialConfig) withDefaults() dialConfig {
@@ -173,6 +174,7 @@ func newDialScheduler(config dialConfig, it enode.Iterator, setupFunc dialSetupF
 		remStaticCh: make(chan *enode.Node),
 		addPeerCh:   make(chan *conn),
 		remPeerCh:   make(chan *conn),
+		recheckCh:   make(chan struct{}, 1),
 	}
 	d.lastStatsLog = d.clock.Now()
 	d.ctx, d.cancel = context.WithCancel(context.Background())
@@ -217,6 +219,13 @@ func (d *dialScheduler) peerRemoved(c *conn) {
 	select {
 	case d.remPeerCh <- c:
 	case <-d.ctx.Done():
+	}
+}
+
+func (d *dialScheduler) recheckStatic() {
+	select {
+	case d.recheckCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -300,6 +309,14 @@ loop:
 
 		case <-historyExp:
 			d.expireHistory()
+
+		case <-d.recheckCh:
+			for id, task := range d.static {
+				if task.staticPoolIndex >= 0 && d.checkDial(task.dest) != nil {
+					d.removeFromStaticPool(task.staticPoolIndex)
+				}
+				d.updateStaticPool(id)
+			}
 
 		case <-d.ctx.Done():
 			it.Close()
@@ -386,6 +403,11 @@ func (d *dialScheduler) freeDialSlots() int {
 
 // checkDial returns an error if node n should not be dialed.
 func (d *dialScheduler) checkDial(n *enode.Node) error {
+	if d.checkNode != nil {
+		if err := d.checkNode(n); err != nil {
+			return err
+		}
+	}
 	if n.ID() == d.self {
 		return errSelf
 	}
@@ -412,11 +434,15 @@ func (d *dialScheduler) checkDial(n *enode.Node) error {
 
 // startStaticDials starts n static dial tasks.
 func (d *dialScheduler) startStaticDials(n int) (started int) {
-	for started = 0; started < n && len(d.staticPool) > 0; started++ {
+	for started < n && len(d.staticPool) > 0 {
 		idx := d.rand.Intn(len(d.staticPool))
 		task := d.staticPool[idx]
-		d.startDial(task)
 		d.removeFromStaticPool(idx)
+		if d.checkDial(task.dest) != nil {
+			continue
+		}
+		d.startDial(task)
+		started++
 	}
 	return started
 }

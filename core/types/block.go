@@ -93,8 +93,8 @@ type Header struct {
 	Nonce       BlockNonce     `json:"nonce"`
 	BlockType   uint8          `json:"blockType"      gencodec:"required"`
 	KeyHash     common.Hash    `json:"keyHash"       gencodec:"required"`
-	KeyInfo     []byte         `json:"keyInfo"       gencodec:"required"`
-	SignInfo    SignInfo
+	KeyInfo     []byte         `json:"keyInfo"`
+	SignInfo    SignInfo       `json:"signInfo"`
 }
 
 // field type overrides for gencodec
@@ -105,6 +105,7 @@ type headerMarshaling struct {
 	GasUsed    hexutil.Uint64
 	Time       hexutil.Uint64
 	Extra      hexutil.Bytes
+	KeyInfo    hexutil.Bytes
 	Hash       common.Hash `json:"hash"` // adds call to Hash() in MarshalJSON
 }
 
@@ -133,6 +134,124 @@ func (h *Header) SetSignInfoNull() {
 
 var headerSize = common.StorageSize(reflect.TypeOf(Header{}).Size())
 
+const (
+	// MaxSignInfoSignatureSize also bounds the HotStuff wire certificate.
+	MaxSignInfoSignatureSize  = 128 * 1024
+	maxSignInfoExceptionsSize = 1024
+
+	// MaxSTARKQCSize includes the format tag and proof length.
+	MaxSTARKQCSize = 512 * 1024
+	starkQCFormat  = "CPH-HOTSTUFF-STARK-QC-MLDSA44-v1"
+	starkQCHeader  = len(starkQCFormat) + 4
+
+	// The P2 block envelope retains the BLS signature alongside the same PQ
+	// proof envelope used on the HotStuff wire. P3 uses the proof-only format.
+	hybridSTARKQCFormat           = "CPH-HOTSTUFF-HYBRID-STARK-QC-MLDSA44-v1"
+	hybridSTARKQCBLSSignatureSize = 32 // compressed BN254 G1
+	hybridSTARKQCPrefixSize       = len(hybridSTARKQCFormat) + hybridSTARKQCBLSSignatureSize
+	MaxHybridSTARKQCSize          = hybridSTARKQCPrefixSize + MaxSTARKQCSize
+
+	finalityQCFormat     = "CPH-HOTSTUFF-FINALITY-QC-v1"
+	finalityQCHeaderSize = len(finalityQCFormat) + 8 + 4 // round and inner length
+	MaxFinalityQCSize    = finalityQCHeaderSize + MaxHybridSTARKQCSize
+)
+
+// IsSTARKQC identifies the new envelope on both the HotStuff wire and the
+// block header. The envelope header is longer than a historical BLS signature.
+func IsSTARKQC(qc []byte) bool {
+	return len(qc) >= starkQCHeader && bytes.HasPrefix(qc, []byte(starkQCFormat))
+}
+
+func EncodeSTARKQC(proof []byte) ([]byte, error) {
+	if len(proof) == 0 || len(proof) > MaxSTARKQCSize-starkQCHeader {
+		return nil, fmt.Errorf("invalid STARK QC proof size %d", len(proof))
+	}
+	qc := make([]byte, 0, starkQCHeader+len(proof))
+	qc = binary.BigEndian.AppendUint32(append(qc, starkQCFormat...), uint32(len(proof)))
+	return append(qc, proof...), nil
+}
+
+func DecodeSTARKQC(qc []byte) ([]byte, error) {
+	if !IsSTARKQC(qc) || len(qc) <= starkQCHeader || len(qc) > MaxSTARKQCSize {
+		return nil, fmt.Errorf("invalid STARK QC envelope of size %d", len(qc))
+	}
+	proof := qc[starkQCHeader:]
+	if binary.BigEndian.Uint32(qc[len(starkQCFormat):starkQCHeader]) != uint32(len(proof)) {
+		return nil, fmt.Errorf("STARK QC proof length mismatch")
+	}
+	return proof, nil
+}
+
+// IsHybridSTARKQC identifies the block-only envelope carrying BLS AND STARK.
+// Its distinct tag prevents a P2 QC from being interpreted as a P3 PQ-only QC.
+func IsHybridSTARKQC(qc []byte) bool {
+	return bytes.HasPrefix(qc, []byte(hybridSTARKQCFormat))
+}
+
+// EncodeHybridSTARKQC wraps an encoded PQ proof without changing its size
+// limit. The shared signer mask remains in SignInfo.Exceptions.
+func EncodeHybridSTARKQC(blsSig, pqQC []byte) ([]byte, error) {
+	if len(blsSig) != hybridSTARKQCBLSSignatureSize {
+		return nil, fmt.Errorf("invalid hybrid STARK QC BLS size %d", len(blsSig))
+	}
+	if _, err := DecodeSTARKQC(pqQC); err != nil {
+		return nil, err
+	}
+	qc := make([]byte, 0, hybridSTARKQCPrefixSize+len(pqQC))
+	qc = append(qc, hybridSTARKQCFormat...)
+	qc = append(qc, blsSig...)
+	return append(qc, pqQC...), nil
+}
+
+func DecodeHybridSTARKQC(qc []byte) (blsSig, pqQC []byte, err error) {
+	if !IsHybridSTARKQC(qc) || len(qc) <= hybridSTARKQCPrefixSize || len(qc) > MaxHybridSTARKQCSize {
+		return nil, nil, fmt.Errorf("invalid hybrid STARK QC envelope of size %d", len(qc))
+	}
+	blsSig, pqQC = qc[len(hybridSTARKQCFormat):hybridSTARKQCPrefixSize], qc[hybridSTARKQCPrefixSize:]
+	if _, err := DecodeSTARKQC(pqQC); err != nil {
+		return nil, nil, err
+	}
+	return blsSig, pqQC, nil
+}
+
+// FinalityVoteState binds a commit vote to its consensus round and proposal.
+// The PQ vote domain separately commits the chain, committee and block height.
+func FinalityVoteState(round uint64, proposal []byte) []byte {
+	state, _ := rlp.EncodeToBytes([]interface{}{[]byte("CPH-HS-COMMIT-v1"), round, proposal})
+	return state
+}
+
+func IsFinalityQC(qc []byte) bool {
+	// A historical 32-byte BLS signature may begin with any bytes. Require
+	// the complete, longer header before identifying the new envelope.
+	return len(qc) >= finalityQCHeaderSize && bytes.HasPrefix(qc, []byte(finalityQCFormat))
+}
+
+// EncodeFinalityQC records the round needed to reconstruct the final vote
+// state. Its inner QC keeps the signature format appropriate to P1, P2 or P3.
+func EncodeFinalityQC(round uint64, inner []byte) ([]byte, error) {
+	if round == 0 || len(inner) == 0 || len(inner) > MaxHybridSTARKQCSize || IsFinalityQC(inner) {
+		return nil, fmt.Errorf("invalid finality QC inner certificate size %d", len(inner))
+	}
+	qc := make([]byte, 0, finalityQCHeaderSize+len(inner))
+	qc = append(qc, finalityQCFormat...)
+	qc = binary.BigEndian.AppendUint64(qc, round)
+	qc = binary.BigEndian.AppendUint32(qc, uint32(len(inner)))
+	return append(qc, inner...), nil
+}
+
+func DecodeFinalityQC(qc []byte) (round uint64, inner []byte, err error) {
+	if !IsFinalityQC(qc) || len(qc) <= finalityQCHeaderSize || len(qc) > MaxFinalityQCSize {
+		return 0, nil, fmt.Errorf("invalid finality QC envelope of size %d", len(qc))
+	}
+	inner = qc[finalityQCHeaderSize:]
+	round = binary.BigEndian.Uint64(qc[len(finalityQCFormat):])
+	if round == 0 || binary.BigEndian.Uint32(qc[len(finalityQCFormat)+8:finalityQCHeaderSize]) != uint32(len(inner)) || IsFinalityQC(inner) {
+		return 0, nil, fmt.Errorf("invalid finality QC inner certificate")
+	}
+	return round, inner, nil
+}
+
 // Size returns the approximate memory used by all internal contents. It is used
 // to approximate and limit the memory consumption of various caches.
 func (h *Header) Size() common.StorageSize {
@@ -145,6 +264,10 @@ func (h *Header) Size() common.StorageSize {
 // that the unbounded fields are stuffed with junk data to add processing
 // overhead
 func (h *Header) SanityCheck() error {
+	return h.SanityCheckWithSTARKQC(false)
+}
+
+func (h *Header) SanityCheckWithSTARKQC(allowSTARKQC bool) error {
 	if h.Number != nil && !h.Number.IsUint64() {
 		return fmt.Errorf("too large block number: bitlen %d", h.Number.BitLen())
 	}
@@ -155,6 +278,39 @@ func (h *Header) SanityCheck() error {
 	}
 	if eLen := len(h.Extra); eLen > 100*1024 {
 		return fmt.Errorf("too large block extradata: size %d", eLen)
+	}
+	return h.CheckSignInfo(allowSTARKQC)
+}
+
+// CheckSignInfo applies the size and framing rules before cryptographic checks.
+func (h *Header) CheckSignInfo(allowSTARKQC bool) error {
+	signature := h.SignInfo.Signature
+	if IsFinalityQC(signature) {
+		_, inner, err := DecodeFinalityQC(signature)
+		if err != nil {
+			return err
+		}
+		signature = inner
+	}
+	if IsSTARKQC(signature) {
+		if !allowSTARKQC {
+			return fmt.Errorf("STARK QC is not active")
+		}
+		if _, err := DecodeSTARKQC(signature); err != nil {
+			return err
+		}
+	} else if IsHybridSTARKQC(signature) {
+		if !allowSTARKQC {
+			return fmt.Errorf("hybrid STARK QC is not active")
+		}
+		if _, _, err := DecodeHybridSTARKQC(signature); err != nil {
+			return err
+		}
+	} else if size := len(signature); size > MaxSignInfoSignatureSize {
+		return fmt.Errorf("too large signinfo signature: size %d", size)
+	}
+	if size := len(h.SignInfo.Exceptions); size > maxSignInfoExceptionsSize {
+		return fmt.Errorf("too large signinfo exceptions: size %d", size)
 	}
 	return nil
 }
@@ -306,6 +462,9 @@ func CopyHeader(h *Header) *Header {
 		cpy.Extra = make([]byte, len(h.Extra))
 		copy(cpy.Extra, h.Extra)
 	}
+	cpy.KeyInfo = bytes.Clone(h.KeyInfo)
+	cpy.SignInfo.Signature = bytes.Clone(h.SignInfo.Signature)
+	cpy.SignInfo.Exceptions = bytes.Clone(h.SignInfo.Exceptions)
 	return &cpy
 }
 
@@ -373,7 +532,7 @@ func (b *Block) ReceiptHash() common.Hash { return b.header.ReceiptHash }
 func (b *Block) UncleHash() common.Hash   { return b.header.UncleHash }
 func (b *Block) Extra() []byte            { return common.CopyBytes(b.header.Extra) }
 
-//---------------------------------------------------------------------------------------------
+// ---------------------------------------------------------------------------------------------
 func (b *Block) KeyHash() common.Hash { return b.header.KeyHash }
 func (b *Block) KeyInfo() []byte      { return b.header.KeyInfo }
 func (b *Block) BlockType() uint8     { return b.header.BlockType }
@@ -401,6 +560,10 @@ func (b *Block) Size() common.StorageSize {
 // stuffed with junk data to add processing overhead
 func (b *Block) SanityCheck() error {
 	return b.header.SanityCheck()
+}
+
+func (b *Block) SanityCheckWithSTARKQC(allowSTARKQC bool) error {
+	return b.header.SanityCheckWithSTARKQC(allowSTARKQC)
 }
 
 type writeCounter common.StorageSize

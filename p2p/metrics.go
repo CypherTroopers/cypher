@@ -35,7 +35,26 @@ var (
 	egressConnectMeter  = metrics.NewRegisteredMeter("p2p/dials", nil)
 	egressTrafficMeter  = metrics.NewRegisteredMeter(egressMeterName, nil)
 	activePeerGauge     = metrics.NewRegisteredGauge("p2p/peers", nil)
+
+	rlpxHybridPeers       = metrics.NewRegisteredGauge("p2p/rlpx/peers/hybrid", nil)
+	rlpxLegacyPeers       = metrics.NewRegisteredGauge("p2p/rlpx/peers/legacy", nil)
+	rlpxHybridHandshakes  = metrics.NewRegisteredCounter("p2p/rlpx/handshake/hybrid", nil)
+	rlpxLegacyHandshakes  = metrics.NewRegisteredCounter("p2p/rlpx/handshake/legacy", nil)
+	rlpxFailedHandshakes  = metrics.NewRegisteredCounter("p2p/rlpx/handshake/failed", nil)
+	rlpxRequiredRejected  = metrics.NewRegisteredCounter("p2p/rlpx/handshake/pq_required", nil)
+	rlpxInvalidExtensions = metrics.NewRegisteredCounter("p2p/rlpx/handshake/invalid_pq_extension", nil)
+	rlpxFailedHello       = metrics.NewRegisteredCounter("p2p/rlpx/hello/failed", nil)
 )
+
+func countRLPXPeer(t transport, delta int64) {
+	if conn, ok := t.(*rlpx); ok {
+		if conn.pqHybrid {
+			rlpxHybridPeers.Inc(delta)
+		} else {
+			rlpxLegacyPeers.Inc(delta)
+		}
+	}
+}
 
 // meteredConn is a wrapper around a net.Conn that meters both the
 // inbound and outbound network traffic.

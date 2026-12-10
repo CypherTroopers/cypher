@@ -17,6 +17,7 @@
 package reconfig
 
 import (
+	"math/big"
 
 	//	"runtime"
 	"sync"
@@ -129,6 +130,10 @@ func (t *paceMakerTimer) loopTimer() {
 			return
 		}
 
+		if t.config.IsPQConsensus(new(big.Int).SetUint64(t.service.GetCurrentView().TxNumber + 1)) {
+			// P1+ finality has its own durable monotonic-round pacemaker.
+			continue
+		}
 		if beStop || startTime == maxPaceMakerTime {
 			continue
 		}

@@ -39,7 +39,7 @@ import (
 	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/core/vm"
 
-	//	"github.com/cypherium/cypher/crypto"
+	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/eth/downloader"
 	"github.com/cypherium/cypher/eth/filters"
 	"github.com/cypherium/cypher/eth/gasprice"
@@ -96,9 +96,11 @@ type Ethereum struct {
 	networkID     uint64
 	netRPCService *ethapi.PublicNetAPI
 
-	p2pServer *p2p.Server
-	extIP     net.IP
-	lock      sync.RWMutex // Protects the variadic fields (e.g. gas price and etherbase)
+	p2pServer    *p2p.Server
+	pqPolicySub  event.Subscription
+	pqPolicyDone chan struct{}
+	extIP        net.IP
+	lock         sync.RWMutex // Protects the variadic fields (e.g. gas price and etherbase)
 
 	consensusServicePendingLogsFeed *event.Feed
 }
@@ -137,11 +139,20 @@ func New(stack *node.Node, config *Config) (*Ethereum, error) {
 	if _, ok := genesisErr.(*params.ConfigCompatError); genesisErr != nil && !ok {
 		return nil, genesisErr
 	}
-	chainConfig, genesisHash, _ := core.SetupGenesisBlock(chainDb, config.Genesis)
-	if _, ok := genesisErr.(*params.ConfigCompatError); genesisErr != nil && !ok {
-		return nil, genesisErr
+	chainConfig, genesisHash, err := core.SetupGenesisBlock(chainDb, config.Genesis)
+	if err != nil {
+		return nil, err
 	}
 	log.Info("Initialised chain configuration", "config", chainConfig)
+	if chainConfig.PQBlock != nil {
+		// Prepare both identities before P0. Optional PQ connectivity must also
+		// work for a node still syncing old blocks after the network upgraded.
+		// Actual legacy admission is controlled by the canonical height below.
+		domain := crypto.Keccak256Hash([]byte("CPH-P2P-PQ-v1"), genesisHash[:], chainConfig.ChainID.Bytes())
+		if err := stack.EnablePQTransport(domain); err != nil {
+			return nil, err
+		}
+	}
 	chainConfig.RnetPort = config.RnetPort
 	chainConfig.EnabledTPS = config.EnableTPS
 
@@ -253,7 +264,17 @@ func New(stack *node.Node, config *Config) (*Ethereum, error) {
 	}
 	eth.APIBackend.gpo = gasprice.NewOracle(eth.APIBackend, gpoParams)
 
-	eth.dialCandidates, err = eth.setupDiscovery(&stack.Config().P2P)
+	if chainConfig.PQBlock != nil {
+		eth.p2pServer.PQTransportRequired = func() bool {
+			next := new(big.Int).Add(eth.blockchain.CurrentBlock().Number(), common.Big1)
+			return chainConfig.IsPQDefault(next)
+		}
+		eth.p2pServer.LegacyDiscoveryDisabled = func() bool {
+			next := new(big.Int).Add(eth.blockchain.CurrentBlock().Number(), common.Big1)
+			return chainConfig.IsPQRetireLegacy(next)
+		}
+	}
+	eth.dialCandidates, err = eth.setupDiscovery(&eth.p2pServer.Config)
 	if err != nil {
 		return nil, err
 	}
@@ -389,60 +410,63 @@ func (s *Ethereum) Etherbase() (eb common.Address, err error) {
 	return common.Address{}, fmt.Errorf("etherbase must be explicitly specified")
 }
 
-/*??
+/*
+??
 // isLocalBlock checks whether the specified block is mined
 // by local miner accounts.
 //
 // We regard two types of accounts as local miner account: etherbase
 // and accounts specified via `txpool.locals` flag.
-func (s *Ethereum) isLocalBlock(block *types.Block) bool {
-	author, err := s.engine.Author(block.Header())
-	if err != nil {
-		log.Warn("Failed to retrieve block author", "number", block.NumberU64(), "hash", block.Hash(), "err", err)
-		return false
-	}
-	// Check whether the given address is etherbase.
-	s.lock.RLock()
-	etherbase := s.etherbase
-	s.lock.RUnlock()
-	if author == etherbase {
-		return true
-	}
-	// Check whether the given address is specified by `txpool.local`
-	// CLI flag.
-	for _, account := range s.config.TxPool.Locals {
-		if account == author {
+
+	func (s *Ethereum) isLocalBlock(block *types.Block) bool {
+		author, err := s.engine.Author(block.Header())
+		if err != nil {
+			log.Warn("Failed to retrieve block author", "number", block.NumberU64(), "hash", block.Hash(), "err", err)
+			return false
+		}
+		// Check whether the given address is etherbase.
+		s.lock.RLock()
+		etherbase := s.etherbase
+		s.lock.RUnlock()
+		if author == etherbase {
 			return true
 		}
+		// Check whether the given address is specified by `txpool.local`
+		// CLI flag.
+		for _, account := range s.config.TxPool.Locals {
+			if account == author {
+				return true
+			}
+		}
+		return false
 	}
-	return false
-}
 
 // shouldPreserve checks whether we should preserve the given block
 // during the chain reorg depending on whether the author of block
 // is a local account.
-func (s *Ethereum) shouldPreserve(block *types.Block) bool {
-	// The reason we need to disable the self-reorg preserving for clique
-	// is it can be probable to introduce a deadlock.
-	//
-	// e.g. If there are 7 available signers
-	//
-	// r1   A
-	// r2     B
-	// r3       C
-	// r4         D
-	// r5   A      [X] F G
-	// r6    [X]
-	//
-	// In the round5, the inturn signer E is offline, so the worst case
-	// is A, F and G sign the block of round5 and reject the block of opponents
-	// and in the round6, the last available signer B is offline, the whole
-	// network is stuck.
-	if _, ok := s.engine.(*clique.Clique); ok {
-		return false
+
+	func (s *Ethereum) shouldPreserve(block *types.Block) bool {
+		// The reason we need to disable the self-reorg preserving for clique
+		// is it can be probable to introduce a deadlock.
+		//
+		// e.g. If there are 7 available signers
+		//
+		// r1   A
+		// r2     B
+		// r3       C
+		// r4         D
+		// r5   A      [X] F G
+		// r6    [X]
+		//
+		// In the round5, the inturn signer E is offline, so the worst case
+		// is A, F and G sign the block of round5 and reject the block of opponents
+		// and in the round6, the last available signer B is offline, the whole
+		// network is stuck.
+		if _, ok := s.engine.(*clique.Clique); ok {
+			return false
+		}
+		return s.isLocalBlock(block)
 	}
-	return s.isLocalBlock(block)
-}
 */
 func (s *Ethereum) shouldPreserve(block *types.Block) bool {
 	return false
@@ -463,62 +487,64 @@ func (s *Ethereum) SetEtherbase(etherbase common.Address) {
 // StartMining starts the miner with the given number of CPU threads. If mining
 // is already running, this method adjust the number of threads allowed to use
 // and updates the minimum price required by the transaction pool.
-func (s *Ethereum) StartMining(threads int) error {
-	// Update the thread count within the consensus engine
-	type threaded interface {
-		SetThreads(threads int)
-	}
-	if th, ok := s.engine.(threaded); ok {
-		log.Info("Updated mining threads", "threads", threads)
-		if threads == 0 {
-			threads = -1 // Disable the miner from within
-		}
-		th.SetThreads(threads)
-	}
-	// If the miner was not running, initialize it
-	if !s.IsMining() {
-		// Propagate the initial price point to the transaction pool
-		s.lock.RLock()
-		price := s.gasPrice
-		s.lock.RUnlock()
-		s.txPool.SetGasPrice(price)
 
-		// Configure the local mining address
-		eb, err := s.Etherbase()
-		if err != nil {
-			log.Error("Cannot start mining without etherbase", "err", err)
-			return fmt.Errorf("etherbase missing: %v", err)
+	func (s *Ethereum) StartMining(threads int) error {
+		// Update the thread count within the consensus engine
+		type threaded interface {
+			SetThreads(threads int)
 		}
-		if clique, ok := s.engine.(*clique.Clique); ok {
-			wallet, err := s.accountManager.Find(accounts.Account{Address: eb})
-			if wallet == nil || err != nil {
-				log.Error("Etherbase account unavailable locally", "err", err)
-				return fmt.Errorf("signer missing: %v", err)
+		if th, ok := s.engine.(threaded); ok {
+			log.Info("Updated mining threads", "threads", threads)
+			if threads == 0 {
+				threads = -1 // Disable the miner from within
 			}
-			clique.Authorize(eb, wallet.SignData)
+			th.SetThreads(threads)
 		}
-		// If mining is started, we can disable the transaction rejection mechanism
-		// introduced to speed sync times.
-		atomic.StoreUint32(&s.protocolManager.acceptTxs, 1)
+		// If the miner was not running, initialize it
+		if !s.IsMining() {
+			// Propagate the initial price point to the transaction pool
+			s.lock.RLock()
+			price := s.gasPrice
+			s.lock.RUnlock()
+			s.txPool.SetGasPrice(price)
 
-		go s.miner.Start(eb)
+			// Configure the local mining address
+			eb, err := s.Etherbase()
+			if err != nil {
+				log.Error("Cannot start mining without etherbase", "err", err)
+				return fmt.Errorf("etherbase missing: %v", err)
+			}
+			if clique, ok := s.engine.(*clique.Clique); ok {
+				wallet, err := s.accountManager.Find(accounts.Account{Address: eb})
+				if wallet == nil || err != nil {
+					log.Error("Etherbase account unavailable locally", "err", err)
+					return fmt.Errorf("signer missing: %v", err)
+				}
+				clique.Authorize(eb, wallet.SignData)
+			}
+			// If mining is started, we can disable the transaction rejection mechanism
+			// introduced to speed sync times.
+			atomic.StoreUint32(&s.protocolManager.acceptTxs, 1)
+
+			go s.miner.Start(eb)
+		}
+		return nil
 	}
-	return nil
-}
 
 // StopMining terminates the miner, both at the consensus engine level as well as
 // at the block creation level.
-func (s *Ethereum) StopMining() {
-	// Update the thread count within the consensus engine
-	type threaded interface {
-		SetThreads(threads int)
+
+	func (s *Ethereum) StopMining() {
+		// Update the thread count within the consensus engine
+		type threaded interface {
+			SetThreads(threads int)
+		}
+		if th, ok := s.engine.(threaded); ok {
+			th.SetThreads(-1)
+		}
+		// Stop the block creating itself
+		s.miner.Stop()
 	}
-	if th, ok := s.engine.(threaded); ok {
-		th.SetThreads(-1)
-	}
-	// Stop the block creating itself
-	s.miner.Stop()
-}
 */
 func (s *Ethereum) ServiceIsRunning() bool { return s.reconfig.ServiceIsRunning() }
 
@@ -677,7 +703,7 @@ func (s *Ethereum) WaitForConsensusSync(timeout time.Duration) error {
 	return nil
 }
 
-func (s *Ethereum) StartMining(local bool, eb common.Address, pubKey ed25519.PublicKey) error {
+func (s *Ethereum) StartMining(local bool, eb common.Address, pubKey ed25519.PublicKey, pqProof, pqOnlyProof string) error {
 	// If the miner was not running, initialize it
 	if !s.IsMining() {
 		s.lock.RLock()
@@ -685,7 +711,7 @@ func (s *Ethereum) StartMining(local bool, eb common.Address, pubKey ed25519.Pub
 		s.lock.RUnlock()
 		s.txPool.SetGasPrice(price)
 		atomic.StoreUint32(&s.protocolManager.acceptTxs, 1)
-		go s.miner.Start(pubKey, eb)
+		go s.miner.Start(pubKey, eb, pqProof, pqOnlyProof)
 	}
 	return nil
 }
@@ -746,12 +772,53 @@ func (s *Ethereum) Start() error {
 	}
 	// Start the networking layer and the light server if requested
 	s.protocolManager.Start(maxPeers)
+	s.startPQTransportPolicyUpdate()
 	return nil
+}
+
+// startPQTransportPolicyUpdate promptly closes legacy sessions at the boundary.
+// Server admission and message I/O independently consult the same live policy.
+func (s *Ethereum) startPQTransportPolicyUpdate() {
+	if s.p2pServer.PQTransportRequired == nil {
+		return
+	}
+	heads := make(chan core.ChainHeadEvent, 16)
+	s.pqPolicySub = s.blockchain.SubscribeChainHeadEvent(heads)
+	s.pqPolicyDone = make(chan struct{})
+	lastRequired := s.p2pServer.PQTransportRequired()
+	lastRetired := s.p2pServer.LegacyDiscoveryDisabled != nil && s.p2pServer.LegacyDiscoveryDisabled()
+	s.p2pServer.RefreshTransportPolicy()
+	go func() {
+		defer close(s.pqPolicyDone)
+		// SetHead and recovery paths do not all publish a ChainHeadEvent. The
+		// periodic recheck only refreshes connections when a policy changes;
+		// packet admission remains synchronous with the canonical height.
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-heads:
+			case <-ticker.C:
+			case <-s.pqPolicySub.Err():
+				return
+			}
+			required := s.p2pServer.PQTransportRequired()
+			retired := s.p2pServer.LegacyDiscoveryDisabled != nil && s.p2pServer.LegacyDiscoveryDisabled()
+			if required != lastRequired || retired != lastRetired {
+				s.p2pServer.RefreshTransportPolicy()
+				lastRequired, lastRetired = required, retired
+			}
+		}
+	}()
 }
 
 // Stop implements node.Lifecycle, terminating all internal goroutines used by the
 // Ethereum protocol.
 func (s *Ethereum) Stop() error {
+	if s.pqPolicySub != nil {
+		s.pqPolicySub.Unsubscribe()
+		<-s.pqPolicyDone
+	}
 	// Stop all the peer-related stuff first.
 	s.protocolManager.Stop()
 
