@@ -100,7 +100,7 @@ Tips:according to you system,please copy `./crypto/bls/lib/yoursystem/*` to `./c
  ```
  #### run node
  ```
-./build/bin/cypher --verbosity 4 --rnetport 7100 --syncmode full  --nat="none --ws --ws.addr="0.0.0.0" --ws.port 8546  --ws.origins "*" --http.corsdomain "*" --http.addr 0.0.0.0 --http --http.api eth,web3,net,txpool --port 6000 --http.port 8000 --targetgaslimit "3758096384" --datadir chaindbname --networkid 16166 --gcmode archive --datadir chaindbname --bootnodes enode://a294a4d23b3c0671eac267ae0df03487e79ae58f52b668514e3510a292a13853dd3070deb6f703fe2c92a68609fcfd603cd6e7cf6ddb418fa523612285219293@218.185.241.185:30301 console
+./build/bin/cypher --verbosity 4 --rnetport 7100 --syncmode full --nat extip:$(curl -4 -s ifconfig.io) --ws --ws.addr 0.0.0.0 --ws.port 8546 --ws.origins "*" --metrics --http --http.addr 0.0.0.0 --http.port 8000 --http.api eth,web3,net,txpool --http.corsdomain "*" --port 6000 --datadir chaindbname --networkid 16166 --gcmode archive --bootnodes enode://45baaba4ed8b04e4f74542dc37a972e801fe7bbcf0d5df7c670551e0d98d68942095de76e44e91761c051c35e590bc8bb5ff33d7415ff24d5a7058eaa73e1416@34.125.2.247:6000 console
  ```
  #### start up parameters help
     
