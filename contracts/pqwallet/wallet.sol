@@ -5,7 +5,7 @@ pragma solidity 0.8.30;
 // public key stays off storage and is checked against its immutable hash.
 contract PQWallet {
     address constant VERIFIER = address(0xc0de);
-    bytes32 constant DOMAIN = keccak256("Colossus-X/PQWallet/ML-DSA-44/v1");
+    bytes32 constant DOMAIN = keccak256("Cypherium/PQWallet/ML-DSA-44/v1");
     bytes32 public immutable keyHash;
     uint256 public nonce;
 
