@@ -18,16 +18,164 @@ package discover
 
 import (
 	"crypto/ecdsa"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sort"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/p2p/discover/v4wire"
 	"github.com/cypherium/cypher/p2p/enode"
 	"github.com/cypherium/cypher/p2p/enr"
 )
+
+var futureExp = uint64(time.Now().Add(24 * time.Hour).Unix())
+
+type udpTest struct {
+	t     *testing.T
+	pipe  *dgramPipe
+	db    *enode.DB
+	udp   *UDPv4
+	table *Table
+}
+
+func newUDPTest(t *testing.T) *udpTest {
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, pipe := newkey(), newpipe()
+	udp, err := ListenV4(pipe, enode.NewLocalNode(db, key), Config{PrivateKey: key})
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	<-udp.tab.initDone
+	return &udpTest{t, pipe, db, udp, udp.tab}
+}
+
+func (test *udpTest) close() {
+	test.udp.Close()
+	test.db.Close()
+}
+
+func (test *udpTest) packetInFrom(key *ecdsa.PrivateKey, addr *net.UDPAddr, data v4wire.Packet) {
+	enc, _, err := v4wire.Encode(key, data)
+	if err == nil {
+		err = test.udp.handlePacket(addr, enc)
+	}
+	if err != nil {
+		test.t.Errorf("incoming %s: %v", data.Name(), err)
+	}
+}
+
+func (test *udpTest) waitPacketOut(validate func(v4wire.Packet, *net.UDPAddr, []byte)) bool {
+	dg, err := test.pipe.receive()
+	if err == errClosed {
+		return true
+	}
+	if err != nil {
+		test.t.Error(err)
+		return true
+	}
+	p, _, hash, err := v4wire.Decode(dg.data)
+	if err != nil {
+		test.t.Error(err)
+		return true
+	}
+	validate(p, &dg.to, hash)
+	return false
+}
+
+// dgramPipe is a fake UDP socket. It queues all sent datagrams.
+type dgramPipe struct {
+	mu      *sync.Mutex
+	cond    *sync.Cond
+	closing chan struct{}
+	closed  bool
+	queue   []dgram
+}
+
+type dgram struct {
+	to   net.UDPAddr
+	data []byte
+}
+
+func newpipe() *dgramPipe {
+	mu := new(sync.Mutex)
+	return &dgramPipe{
+		closing: make(chan struct{}),
+		cond:    &sync.Cond{L: mu},
+		mu:      mu,
+	}
+}
+
+// WriteToUDP queues a datagram.
+func (c *dgramPipe) WriteToUDP(b []byte, to *net.UDPAddr) (n int, err error) {
+	msg := make([]byte, len(b))
+	copy(msg, b)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return 0, errors.New("closed")
+	}
+	c.queue = append(c.queue, dgram{*to, msg})
+	c.cond.Signal()
+	return len(b), nil
+}
+
+// ReadFromUDP just hangs until the pipe is closed.
+func (c *dgramPipe) ReadFromUDP(b []byte) (n int, addr *net.UDPAddr, err error) {
+	<-c.closing
+	return 0, nil, io.EOF
+}
+
+func (c *dgramPipe) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed {
+		close(c.closing)
+		c.closed = true
+	}
+	c.cond.Broadcast()
+	return nil
+}
+
+func (c *dgramPipe) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 30303}
+}
+
+func (c *dgramPipe) receive() (dgram, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var timedOut bool
+	timer := time.AfterFunc(3*time.Second, func() {
+		c.mu.Lock()
+		timedOut = true
+		c.mu.Unlock()
+		c.cond.Broadcast()
+	})
+	defer timer.Stop()
+
+	for len(c.queue) == 0 && !c.closed && !timedOut {
+		c.cond.Wait()
+	}
+	if c.closed {
+		return dgram{}, errClosed
+	}
+	if timedOut {
+		return dgram{}, errTimeout
+	}
+	p := c.queue[0]
+	copy(c.queue, c.queue[1:])
+	c.queue = c.queue[:len(c.queue)-1]
+	return p, nil
+}
 
 func TestUDPv4_Lookup(t *testing.T) {
 	t.Parallel()
@@ -140,11 +288,11 @@ func serveTestnet(test *udpTest, testnet *preminedTestnet) {
 			n, key := testnet.nodeByAddr(to)
 			switch p.(type) {
 			case *v4wire.Ping:
-				test.packetInFrom(nil, key, to, &v4wire.Pong{Expiration: futureExp, ReplyTok: hash})
+				test.packetInFrom(key, to, &v4wire.Pong{Expiration: futureExp, ReplyTok: hash})
 			case *v4wire.Findnode:
 				dist := enode.LogDist(n.ID(), testnet.target.id())
 				nodes := testnet.nodesAtDistance(dist - 1)
-				test.packetInFrom(nil, key, to, &v4wire.Neighbors{Expiration: futureExp, Nodes: nodes})
+				test.packetInFrom(key, to, &v4wire.Neighbors{Expiration: futureExp, Nodes: nodes})
 			}
 		})
 	}

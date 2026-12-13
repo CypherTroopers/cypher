@@ -177,6 +177,21 @@ func TestDiskLayerExternalInvalidationPartialFlatten(t *testing.T) {
 	}
 }
 
+// An empty filter guarantees a miss regardless of the random bloom offsets.
+func TestDiffLayerStaleOnBloomMiss(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+	base := &diskLayer{diskdb: db, cache: fastcache.New(512 * 1024)}
+	ref := newDiffLayer(base, common.Hash{1}, nil, nil, nil)
+	ref.Update(common.Hash{2}, nil, nil, nil).flatten()
+	if _, err := ref.AccountRLP(common.Hash{3}); err != ErrSnapshotStale {
+		t.Errorf("account lookup: %v", err)
+	}
+	if _, err := ref.Storage(common.Hash{3}, common.Hash{4}); err != ErrSnapshotStale {
+		t.Errorf("storage lookup: %v", err)
+	}
+}
+
 // Tests that if a diff layer becomes stale, no active external references will
 // be returned with junk data. This version of the test flattens every diff layer
 // to check internal corner case around the bottom-most memory accumulator.

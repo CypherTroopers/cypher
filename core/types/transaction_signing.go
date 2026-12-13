@@ -22,11 +22,12 @@ import (
 	"fmt"
 	"math/big"
 
-	"github.com/cypherium/cypher/log"
-
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/crypto"
+	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/params"
+
+	eth "github.com/ethereum/go-ethereum/core/types"
 )
 
 var (
@@ -154,6 +155,13 @@ func (s EIP155Signer) Equal(s2 Signer) bool {
 var big8 = big.NewInt(8)
 
 func (s EIP155Signer) Sender(tx *Transaction) (common.Address, error) {
+	if tx.typed != nil {
+		if s.chainId.Cmp(tx.ChainId()) != 0 {
+			return common.Address{}, ErrInvalidChainId
+		}
+		a, err := eth.Sender(eth.LatestSignerForChainID(s.chainId), tx.typed)
+		return common.Address(a), err
+	}
 	if !tx.Protected() {
 		return HomesteadSigner{}.Sender(tx)
 	}
@@ -169,6 +177,9 @@ func (s EIP155Signer) Sender(tx *Transaction) (common.Address, error) {
 // SignatureValues returns signature values. This signature
 // needs to be in the [R || S || V] format where V is 0 or 1.
 func (s EIP155Signer) SignatureValues(tx *Transaction, sig []byte) (R, S, V *big.Int, err error) {
+	if tx.typed != nil {
+		return eth.LatestSignerForChainID(s.chainId).SignatureValues(tx.typed, sig)
+	}
 	R, S, V, err = HomesteadSigner{}.SignatureValues(tx, sig)
 	if err != nil {
 		return nil, nil, nil, err
@@ -183,6 +194,9 @@ func (s EIP155Signer) SignatureValues(tx *Transaction, sig []byte) (R, S, V *big
 // Hash returns the hash to be signed by the sender.
 // It does not uniquely identify the transaction.
 func (s EIP155Signer) Hash(tx *Transaction) common.Hash {
+	if tx.typed != nil {
+		return common.Hash(eth.LatestSignerForChainID(s.chainId).Hash(tx.typed))
+	}
 	return rlpHash([]interface{}{
 		tx.data.AccountNonce,
 		tx.data.Price,

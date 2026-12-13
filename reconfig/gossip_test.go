@@ -18,6 +18,7 @@ package reconfig
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +27,21 @@ import (
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/rnet/network"
 )
+
+func TestGossipTargets(t *testing.T) {
+	members := []*common.Cnode{{Address: "a"}, {Address: "b"}, {Address: "c"}, {Address: "d"}}
+	if got := gossipTargets(members, "b"); !slices.Equal(got, []string{"a", "c", "d"}) {
+		t.Fatalf("missing committee member in %v", got)
+	}
+	for _, address := range []string{"e", "f", "g", "h", "i", "j", "k", ""} {
+		members = append(members, &common.Cnode{Address: address})
+	}
+	got := gossipTargets(members, "a")
+	slices.Sort(got)
+	if len(got) != len(members)/2+3 || slices.Contains(got, "a") || slices.Contains(got, "") || len(slices.Compact(got)) != len(got) {
+		t.Fatalf("invalid gossip targets %v", got)
+	}
+}
 
 func newRunningTestNetService(timeout time.Duration) *netService {
 	s := &netService{

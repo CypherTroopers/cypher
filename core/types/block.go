@@ -31,7 +31,13 @@ import (
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/hexutil"
 	"github.com/cypherium/cypher/crypto"
+	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/rlp"
+
+	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
+	eth "github.com/ethereum/go-ethereum/core/types"
+	ethrlp "github.com/ethereum/go-ethereum/rlp"
 	"golang.org/x/crypto/sha3"
 )
 
@@ -76,36 +82,108 @@ func (n *BlockNonce) UnmarshalText(input []byte) error {
 
 // Header represents a block header in the Ethereum blockchain.
 type Header struct {
-	ParentHash  common.Hash    `json:"parentHash"       gencodec:"required"`
-	UncleHash   common.Hash    `json:"sha3Uncles"       gencodec:"required"`
-	Coinbase    common.Address `json:"miner"            gencodec:"required"`
-	Root        common.Hash    `json:"stateRoot"        gencodec:"required"`
-	TxHash      common.Hash    `json:"transactionsRoot" gencodec:"required"`
-	ReceiptHash common.Hash    `json:"receiptsRoot"     gencodec:"required"`
-	Bloom       Bloom          `json:"logsBloom"        gencodec:"required"`
-	Difficulty  *big.Int       `json:"difficulty"       gencodec:"required"`
-	Number      *big.Int       `json:"number"           gencodec:"required"`
-	GasLimit    uint64         `json:"gasLimit"         gencodec:"required"`
-	GasUsed     uint64         `json:"gasUsed"          gencodec:"required"`
-	Time        uint64         `json:"timestamp"        gencodec:"required"`
-	Extra       []byte         `json:"extraData"        gencodec:"required"`
-	MixDigest   common.Hash    `json:"mixHash"`
-	Nonce       BlockNonce     `json:"nonce"`
-	BlockType   uint8          `json:"blockType"      gencodec:"required"`
-	KeyHash     common.Hash    `json:"keyHash"       gencodec:"required"`
-	KeyInfo     []byte         `json:"keyInfo"       gencodec:"required"`
-	SignInfo    SignInfo
+	ParentHash    common.Hash    `json:"parentHash"       gencodec:"required"`
+	UncleHash     common.Hash    `json:"sha3Uncles"       gencodec:"required"`
+	Coinbase      common.Address `json:"miner"            gencodec:"required"`
+	Root          common.Hash    `json:"stateRoot"        gencodec:"required"`
+	TxHash        common.Hash    `json:"transactionsRoot" gencodec:"required"`
+	ReceiptHash   common.Hash    `json:"receiptsRoot"     gencodec:"required"`
+	Bloom         Bloom          `json:"logsBloom"        gencodec:"required"`
+	Difficulty    *big.Int       `json:"difficulty"       gencodec:"required"`
+	Number        *big.Int       `json:"number"           gencodec:"required"`
+	GasLimit      uint64         `json:"gasLimit"         gencodec:"required"`
+	GasUsed       uint64         `json:"gasUsed"          gencodec:"required"`
+	Time          uint64         `json:"timestamp"        gencodec:"required"`
+	Extra         []byte         `json:"extraData"        gencodec:"required"`
+	MixDigest     common.Hash    `json:"mixHash"`
+	Nonce         BlockNonce     `json:"nonce"`
+	BlockType     uint8          `json:"blockType"      gencodec:"required"`
+	KeyHash       common.Hash    `json:"keyHash"       gencodec:"required"`
+	KeyInfo       []byte         `json:"keyInfo"       gencodec:"required"`
+	SignInfo      SignInfo
+	BaseFee       *big.Int `json:"baseFeePerGas,omitempty" rlp:"optional"`
+	BlobGasUsed   *uint64  `json:"blobGasUsed,omitempty" rlp:"optional"`
+	ExcessBlobGas *uint64  `json:"excessBlobGas,omitempty" rlp:"optional"`
+}
+
+// Cypherium's original codec has no optional tail fields. Use the newer
+// codec only for headers, keeping the exact original pre-London field list.
+type headerRLP Header
+
+func (h Header) EncodeRLP(w io.Writer) error { return ethrlp.Encode(w, (*headerRLP)(&h)) }
+func (h *Header) DecodeRLP(s *rlp.Stream) error {
+	raw, err := s.Raw()
+	if err != nil {
+		return err
+	}
+	*h = Header{}
+	return ethrlp.DecodeBytes(raw, (*headerRLP)(h))
+}
+
+func (h *Header) feeHeader() *eth.Header {
+	return &eth.Header{Number: h.Number, GasLimit: h.GasLimit, GasUsed: h.GasUsed, Time: h.Time,
+		BaseFee: h.BaseFee, BlobGasUsed: h.BlobGasUsed, ExcessBlobGas: h.ExcessBlobGas}
+}
+
+// SetExecutionFees prepares a new child. Retain the Cypherium gas-limit
+// bounds across London. The EIP-1559 target is half that existing limit.
+func (h *Header) SetExecutionFees(c *params.ChainConfig, parent *Header) {
+	h.BaseFee, h.BlobGasUsed, h.ExcessBlobGas = nil, nil, nil
+	if !c.IsLondon(h.Number) {
+		return
+	}
+	cfg := c.ExecutionConfig(h.Number)
+	h.BaseFee = eip1559.CalcBaseFee(cfg, parent.feeHeader())
+	if c.IsBlob(h.Number) {
+		excess := eip4844.CalcExcessBlobGas(cfg, parent.feeHeader(), h.Time)
+		h.BlobGasUsed, h.ExcessBlobGas = new(uint64), &excess
+	}
+}
+
+func (h *Header) BlobFee(c *params.ChainConfig) *big.Int {
+	if !c.IsBlob(h.Number) || h.ExcessBlobGas == nil {
+		return nil
+	}
+	return eip4844.CalcBlobFee(c.ExecutionConfig(h.Number), h.feeHeader())
+}
+
+func (h *Header) VerifyExecutionFees(c *params.ChainConfig, parent *Header) error {
+	if !c.IsLondon(h.Number) {
+		if h.BaseFee != nil || h.BlobGasUsed != nil || h.ExcessBlobGas != nil {
+			return fmt.Errorf("unexpected execution fee fields before London")
+		}
+		return nil
+	}
+	if parent.Number.Uint64()+1 != h.Number.Uint64() || (c.IsLondon(parent.Number) && (parent.BaseFee == nil || parent.GasLimit < 2)) ||
+		(parent.ExcessBlobGas != nil && parent.BlobGasUsed == nil) {
+		return fmt.Errorf("invalid execution fee parent")
+	}
+	cfg := c.ExecutionConfig(h.Number)
+	want := eip1559.CalcBaseFee(cfg, parent.feeHeader())
+	if h.BaseFee == nil || h.BaseFee.Cmp(want) != 0 {
+		return fmt.Errorf("invalid base fee: have %v want %v", h.BaseFee, want)
+	}
+	if c.IsBlob(h.Number) {
+		return eip4844.VerifyEIP4844Header(cfg, parent.feeHeader(), h.feeHeader())
+	}
+	if h.BlobGasUsed != nil || h.ExcessBlobGas != nil {
+		return fmt.Errorf("unexpected blob fields while blob transactions are disabled")
+	}
+	return nil
 }
 
 // field type overrides for gencodec
 type headerMarshaling struct {
-	Difficulty *hexutil.Big
-	Number     *hexutil.Big
-	GasLimit   hexutil.Uint64
-	GasUsed    hexutil.Uint64
-	Time       hexutil.Uint64
-	Extra      hexutil.Bytes
-	Hash       common.Hash `json:"hash"` // adds call to Hash() in MarshalJSON
+	BaseFee       *hexutil.Big
+	BlobGasUsed   *hexutil.Uint64
+	ExcessBlobGas *hexutil.Uint64
+	Difficulty    *hexutil.Big
+	Number        *hexutil.Big
+	GasLimit      hexutil.Uint64
+	GasUsed       hexutil.Uint64
+	Time          hexutil.Uint64
+	Extra         hexutil.Bytes
+	Hash          common.Hash `json:"hash"` // adds call to Hash() in MarshalJSON
 }
 
 type SignInfo struct {
@@ -296,6 +374,17 @@ func NewBlockWithHeader(header *Header) *Block {
 // modifying a header variable.
 func CopyHeader(h *Header) *Header {
 	cpy := *h
+	if h.BaseFee != nil {
+		cpy.BaseFee = new(big.Int).Set(h.BaseFee)
+	}
+	if h.BlobGasUsed != nil {
+		v := *h.BlobGasUsed
+		cpy.BlobGasUsed = &v
+	}
+	if h.ExcessBlobGas != nil {
+		v := *h.ExcessBlobGas
+		cpy.ExcessBlobGas = &v
+	}
 	if cpy.Difficulty = new(big.Int); h.Difficulty != nil {
 		cpy.Difficulty.Set(h.Difficulty)
 	}
@@ -373,7 +462,7 @@ func (b *Block) ReceiptHash() common.Hash { return b.header.ReceiptHash }
 func (b *Block) UncleHash() common.Hash   { return b.header.UncleHash }
 func (b *Block) Extra() []byte            { return common.CopyBytes(b.header.Extra) }
 
-//---------------------------------------------------------------------------------------------
+// ---------------------------------------------------------------------------------------------
 func (b *Block) KeyHash() common.Hash { return b.header.KeyHash }
 func (b *Block) KeyInfo() []byte      { return b.header.KeyInfo }
 func (b *Block) BlockType() uint8     { return b.header.BlockType }
@@ -388,7 +477,7 @@ func (b *Block) Body() *Body { return &Body{b.transactions, b.uncles} }
 // Size returns the true RLP encoded storage size of the block, either by encoding
 // and returning it, or returning a previsouly cached value.
 func (b *Block) Size() common.StorageSize {
-	if size := b.size.Load(); size != nil {
+	if size := b.size.Load(); size != nil && size.(common.StorageSize) != 0 {
 		return size.(common.StorageSize)
 	}
 	c := writeCounter(0)
@@ -463,6 +552,7 @@ func (b *Block) Hash() common.Hash {
 func (b *Block) SetSignature(sig []byte, exceptions []byte) {
 	b.header.SignInfo.Signature = sig
 	b.header.SignInfo.Exceptions = exceptions
+	b.size.Store(common.StorageSize(0))
 }
 
 func (b *Block) SetKeyblock(keyblock *KeyBlock) {

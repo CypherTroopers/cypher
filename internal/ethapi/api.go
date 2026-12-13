@@ -23,14 +23,14 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
+
 	"github.com/cypherium/cypher/accounts"
 	"github.com/cypherium/cypher/accounts/abi"
 	"github.com/cypherium/cypher/accounts/keystore"
-	"github.com/davecgh/go-spew/spew"
-
 	//"github.com/cypherium/cypher/accounts/scwallet"
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/hexutil"
@@ -38,16 +38,25 @@ import (
 	"github.com/cypherium/cypher/consensus/clique"
 	"github.com/cypherium/cypher/consensus/ethash"
 	"github.com/cypherium/cypher/core"
+	"github.com/cypherium/cypher/core/forkid"
 	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/core/vm"
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/p2p"
 	"github.com/cypherium/cypher/params"
-
+	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/rlp"
 	"github.com/cypherium/cypher/rpc"
-	"github.com/cypherium/cypher/reconfig/bftview"
+
+	"github.com/davecgh/go-spew/spew"
+	ethcommon "github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
+	ethcore "github.com/ethereum/go-ethereum/core"
+	eth "github.com/ethereum/go-ethereum/core/types"
+	ethvm "github.com/ethereum/go-ethereum/core/vm"
+	ethparams "github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
 )
 
 type TransactionType uint8
@@ -71,6 +80,11 @@ func NewPublicEthereumAPI(b Backend) *PublicEthereumAPI {
 
 // GasPrice returns a suggestion for a gas price.
 func (s *PublicEthereumAPI) GasPrice(ctx context.Context) (*hexutil.Big, error) {
+	// eth_gasPrice has no destination. Quote the native transfer price.
+	// Contract-aware signing still uses the fee oracle in setDefaults.
+	if s.b.ChainConfig().IsFixedTransfer(new(big.Int).Add(s.b.CurrentBlock().Number(), common.Big1)) {
+		return (*hexutil.Big)(big.NewInt(params.TransferGasPrice)), nil
+	}
 	price, err := s.b.SuggestPrice(ctx)
 	return (*hexutil.Big)(price), err
 }
@@ -461,14 +475,14 @@ func (s *PrivateAccountAPI) SignTransaction(ctx context.Context, args SendTxArgs
 	if args.Gas == nil {
 		return nil, fmt.Errorf("gas not specified")
 	}
-	if args.GasPrice == nil {
-		return nil, fmt.Errorf("gasPrice not specified")
+	if args.GasPrice == nil && args.MaxFeePerGas == nil {
+		return nil, fmt.Errorf("gasPrice or maxFeePerGas required")
 	}
 	if args.Nonce == nil {
 		return nil, fmt.Errorf("nonce not specified")
 	}
 	// Before actually sign the transaction, ensure the transaction fee is reasonable.
-	if err := checkTxFee(args.GasPrice.ToInt(), uint64(*args.Gas), s.b.RPCTxFeeCap()); err != nil {
+	if err := checkTxFee(args.feeCap(), uint64(*args.Gas), s.b.RPCTxFeeCap()); err != nil {
 		return nil, err
 	}
 	signed, err := s.signTransaction(ctx, &args, passwd)
@@ -476,7 +490,7 @@ func (s *PrivateAccountAPI) SignTransaction(ctx context.Context, args SendTxArgs
 		log.Warn("Failed transaction sign attempt", "from", args.From, "to", args.To, "value", args.Value.ToInt(), "err", err)
 		return nil, err
 	}
-	data, err := rlp.EncodeToBytes(signed)
+	data, err := signed.MarshalBinary()
 	if err != nil {
 		return nil, err
 	}
@@ -624,16 +638,16 @@ func (s *PublicBlockChainAPI) KeyBlockNumber() hexutil.Uint64 {
 }
 
 func (s *PublicBlockChainAPI) RescueCommittee(args bftview.RescueCommitteeArgs) (bool, error) {
-    committee, keyBlockHash, err := s.b.RescueCommittee(args.ConfigPath)
-    if err != nil {
-        return false, err
-    }
+	committee, keyBlockHash, err := s.b.RescueCommittee(args.ConfigPath)
+	if err != nil {
+		return false, err
+	}
 	if (keyBlockHash == common.Hash{}) {
-        return false, errors.New("key block hash is empty (invalid config)")
-    }
-    keyblock := s.b.GetKeyBlockChain().GetBlockByHash(keyBlockHash)
-    bftview.SetRescueMode(keyblock.NumberU64(), keyblock.Hash(), committee)
-    return true, nil
+		return false, errors.New("key block hash is empty (invalid config)")
+	}
+	keyblock := s.b.GetKeyBlockChain().GetBlockByHash(keyBlockHash)
+	bftview.SetRescueMode(keyblock.NumberU64(), keyblock.Hash(), committee)
+	return true, nil
 }
 
 // GetBalance returns the amount of wei for the given address in the state of the
@@ -741,10 +755,10 @@ func (s *PublicBlockChainAPI) GetHeaderByHash(ctx context.Context, hash common.H
 }
 
 // GetBlockByNumber returns the requested canonical block.
-// * When blockNr is -1 the chain head is returned.
-// * When blockNr is -2 the pending chain head is returned.
-// * When fullTx is true all transactions in the block are returned, otherwise
-//   only the transaction hash is returned.
+//   - When blockNr is -1 the chain head is returned.
+//   - When blockNr is -2 the pending chain head is returned.
+//   - When fullTx is true all transactions in the block are returned, otherwise
+//     only the transaction hash is returned.
 func (s *PublicBlockChainAPI) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber, fullTx bool) (map[string]interface{}, error) {
 	block, err := s.b.BlockByNumber(ctx, number)
 	if block != nil && err == nil {
@@ -871,6 +885,7 @@ func (s *PublicBlockChainAPI) GetCommitteeMember(ctx context.Context, blockNr rp
 	}
 	return nil, err
 }
+
 // GetCode returns the code stored at the given address in the state for the given block number.
 func (s *PublicBlockChainAPI) GetCode(ctx context.Context, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
 	state, _, err := s.b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHash)
@@ -895,6 +910,14 @@ func (s *PublicBlockChainAPI) GetStorageAt(ctx context.Context, address common.A
 
 // CallArgs represents the arguments for a call.
 type CallArgs struct {
+	Input                *hexutil.Bytes             `json:"input"`
+	AccessList           *eth.AccessList            `json:"accessList,omitempty"`
+	MaxFeePerGas         *hexutil.Big               `json:"maxFeePerGas,omitempty"`
+	MaxPriorityFeePerGas *hexutil.Big               `json:"maxPriorityFeePerGas,omitempty"`
+	AuthorizationList    []eth.SetCodeAuthorization `json:"authorizationList,omitempty"`
+	MaxFeePerBlobGas     *hexutil.Big               `json:"maxFeePerBlobGas,omitempty"`
+	BlobVersionedHashes  []ethcommon.Hash           `json:"blobVersionedHashes,omitempty"`
+
 	From     *common.Address `json:"from"`
 	To       *common.Address `json:"to"`
 	Gas      *hexutil.Uint64 `json:"gas"`
@@ -938,6 +961,9 @@ func (args *CallArgs) ToMessage(globalGasCap uint64) types.Message {
 		data = []byte(*args.Data)
 	}
 
+	if args.Input != nil {
+		data = *args.Input
+	}
 	msg := types.NewMessage(addr, args.To, 0, value, gas, gasPrice, data, false)
 	return msg
 }
@@ -1004,7 +1030,10 @@ func DoCall(ctx context.Context, b Backend, args CallArgs, blockNrOrHash rpc.Blo
 	defer cancel()
 
 	// Get a new instance of the EVM.
-	msg := args.ToMessage(globalGasCap)
+	msg, err := args.executionMessage(globalGasCap, header, b.ChainConfig())
+	if err != nil {
+		return nil, err
+	}
 	evm, vmError, err := b.GetEVM(ctx, msg, state, header)
 	if err != nil {
 		return nil, err
@@ -1110,8 +1139,22 @@ func DoEstimateGas(ctx context.Context, b Backend, args CallArgs, blockNrOrHash 
 		}
 		hi = block.GasLimit()
 	}
+	// Bound the search by the transaction limit, including pending Osaka.
+	if hi > ethparams.MaxTxGas {
+		_, head, err := b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHash)
+		if err != nil {
+			return 0, err
+		}
+		if head != nil && b.ChainConfig().IsOsaka(head.Number) {
+			hi = ethparams.MaxTxGas
+		}
+	}
 	// Recap the highest gas limit with account's available balance.
-	if args.GasPrice != nil && args.GasPrice.ToInt().BitLen() != 0 {
+	feeCap := args.GasPrice
+	if args.MaxFeePerGas != nil {
+		feeCap = args.MaxFeePerGas
+	}
+	if feeCap != nil && feeCap.ToInt().BitLen() != 0 {
 		state, _, err := b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHash)
 		if err != nil {
 			return 0, err
@@ -1124,7 +1167,7 @@ func DoEstimateGas(ctx context.Context, b Backend, args CallArgs, blockNrOrHash 
 			}
 			available.Sub(available, args.Value.ToInt())
 		}
-		allowance := new(big.Int).Div(available, args.GasPrice.ToInt())
+		allowance := new(big.Int).Div(available, feeCap.ToInt())
 
 		// If the allowance is larger than maximum uint64, skip checking
 		if allowance.IsUint64() && hi > allowance.Uint64() {
@@ -1133,7 +1176,7 @@ func DoEstimateGas(ctx context.Context, b Backend, args CallArgs, blockNrOrHash 
 				transfer = new(hexutil.Big)
 			}
 			log.Warn("Gas estimation capped by limited funds", "original", hi, "balance", balance,
-				"sent", transfer.ToInt(), "gasprice", args.GasPrice.ToInt(), "fundable", allowance)
+				"sent", transfer.ToInt(), "gasprice", feeCap.ToInt(), "fundable", allowance)
 			hi = allowance.Uint64()
 		}
 	}
@@ -1264,7 +1307,7 @@ func FormatLogs(logs []vm.StructLog) []StructLogRes {
 
 // RPCMarshalHeader converts the given header to the RPC output .
 func RPCMarshalHeader(head *types.Header) map[string]interface{} {
-	return map[string]interface{}{
+	fields := map[string]interface{}{
 		"number":           (*hexutil.Big)(head.Number),
 		"hash":             head.Hash(),
 		"parentHash":       head.ParentHash,
@@ -1285,6 +1328,16 @@ func RPCMarshalHeader(head *types.Header) map[string]interface{} {
 		"transactionsRoot": head.TxHash,
 		"receiptsRoot":     head.ReceiptHash,
 	}
+	if head.BaseFee != nil {
+		fields["baseFeePerGas"] = (*hexutil.Big)(head.BaseFee)
+	}
+	if head.BlobGasUsed != nil {
+		fields["blobGasUsed"] = (*hexutil.Uint64)(head.BlobGasUsed)
+	}
+	if head.ExcessBlobGas != nil {
+		fields["excessBlobGas"] = (*hexutil.Uint64)(head.ExcessBlobGas)
+	}
+	return fields
 }
 
 // RPCMarshalBlock converts the given block to the RPC output which depends on fullTx. If inclTx is true transactions are
@@ -1382,6 +1435,16 @@ func (s *PublicBlockChainAPI) rpcOutputKeyBlock(b *types.KeyBlock) (map[string]i
 
 // RPCTransaction represents a transaction that will serialize to the RPC representation of a transaction
 type RPCTransaction struct {
+	Type                 hexutil.Uint64             `json:"type"`
+	ChainID              *hexutil.Big               `json:"chainId,omitempty"`
+	YParity              *hexutil.Big               `json:"yParity,omitempty"`
+	AccessList           *eth.AccessList            `json:"accessList,omitempty"`
+	MaxFeePerGas         *hexutil.Big               `json:"maxFeePerGas,omitempty"`
+	MaxPriorityFeePerGas *hexutil.Big               `json:"maxPriorityFeePerGas,omitempty"`
+	AuthorizationList    []eth.SetCodeAuthorization `json:"authorizationList,omitempty"`
+	MaxFeePerBlobGas     *hexutil.Big               `json:"maxFeePerBlobGas,omitempty"`
+	BlobVersionedHashes  []ethcommon.Hash           `json:"blobVersionedHashes,omitempty"`
+
 	BlockHash        *common.Hash    `json:"blockHash"`
 	BlockNumber      *hexutil.Big    `json:"blockNumber"`
 	From             common.Address  `json:"from"`
@@ -1422,6 +1485,23 @@ func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber
 		R:        (*hexutil.Big)(r),
 		S:        (*hexutil.Big)(s),
 	}
+	if t := tx.Typed(); t != nil {
+		list := t.AccessList()
+		if list == nil {
+			list = eth.AccessList{}
+		}
+		result.Type = hexutil.Uint64(t.Type())
+		result.ChainID = (*hexutil.Big)(t.ChainId())
+		result.AccessList = &list
+		result.YParity = result.V
+		if t.Type() >= eth.DynamicFeeTxType {
+			result.MaxFeePerGas = (*hexutil.Big)(t.GasFeeCap())
+			result.MaxPriorityFeePerGas = (*hexutil.Big)(t.GasTipCap())
+		}
+		result.AuthorizationList = t.SetCodeAuthorizations()
+		result.MaxFeePerBlobGas = (*hexutil.Big)(t.BlobGasFeeCap())
+		result.BlobVersionedHashes = t.BlobHashes()
+	}
 	if blockHash != (common.Hash{}) {
 		result.BlockHash = &blockHash
 		result.BlockNumber = (*hexutil.Big)(new(big.Int).SetUint64(blockNumber))
@@ -1441,7 +1521,9 @@ func newRPCTransactionFromBlockIndex(b *types.Block, index uint64) *RPCTransacti
 	if index >= uint64(len(txs)) {
 		return nil
 	}
-	return newRPCTransaction(txs[index], b.Hash(), b.NumberU64(), index)
+	result := newRPCTransaction(txs[index], b.Hash(), b.NumberU64(), index)
+	result.GasPrice = (*hexutil.Big)(txs[index].EffectiveGasPrice(b.Header().BaseFee))
+	return result
 }
 
 // newRPCRawTransactionFromBlockIndex returns the bytes of a transaction given a block and a transaction index.
@@ -1450,7 +1532,7 @@ func newRPCRawTransactionFromBlockIndex(b *types.Block, index uint64) hexutil.By
 	if index >= uint64(len(txs)) {
 		return nil
 	}
-	blob, _ := rlp.EncodeToBytes(txs[index])
+	blob, _ := txs[index].MarshalBinary()
 	return blob
 }
 
@@ -1557,7 +1639,17 @@ func (s *PublicTransactionPoolAPI) GetTransactionByHash(ctx context.Context, has
 		return nil, err
 	}
 	if tx != nil {
-		return newRPCTransaction(tx, blockHash, blockNumber, index), nil
+		result := newRPCTransaction(tx, blockHash, blockNumber, index)
+		if tx.Type() >= 2 {
+			head, err := s.b.HeaderByHash(ctx, blockHash)
+			if err != nil {
+				return nil, err
+			}
+			if head != nil {
+				result.GasPrice = (*hexutil.Big)(tx.EffectiveGasPrice(head.BaseFee))
+			}
+		}
+		return result, nil
 	}
 	// No finalized transaction, try to retrieve it from the pool
 	if tx := s.b.GetPoolTransaction(hash); tx != nil {
@@ -1582,7 +1674,7 @@ func (s *PublicTransactionPoolAPI) GetRawTransactionByHash(ctx context.Context, 
 		}
 	}
 	// Serialize to RLP and return
-	return rlp.EncodeToBytes(tx)
+	return tx.MarshalBinary()
 }
 
 // GetTransactionReceipt returns the transaction receipt for the given transaction hash.
@@ -1620,7 +1712,26 @@ func (s *PublicTransactionPoolAPI) GetTransactionReceipt(ctx context.Context, ha
 		"logsBloom":         receipt.Bloom,
 	}
 
-	fields["status"] = hexutil.Uint(0x01)
+	if len(receipt.PostState) > 0 {
+		fields["root"] = hexutil.Bytes(receipt.PostState)
+	} else {
+		fields["status"] = hexutil.Uint64(receipt.Status)
+	}
+	fields["type"] = hexutil.Uint64(tx.Type())
+	fields["effectiveGasPrice"] = (*hexutil.Big)(tx.GasPrice())
+	if tx.Type() >= 2 {
+		head, err := s.b.HeaderByHash(ctx, blockHash)
+		if err != nil {
+			return nil, err
+		}
+		if head != nil {
+			fields["effectiveGasPrice"] = (*hexutil.Big)(tx.EffectiveGasPrice(head.BaseFee))
+			if tx.Type() == eth.BlobTxType {
+				fields["blobGasUsed"] = hexutil.Uint64(tx.BlobGas())
+				fields["blobGasPrice"] = (*hexutil.Big)(head.BlobFee(s.b.ChainConfig()))
+			}
+		}
+	}
 
 	if receipt.Logs == nil {
 		fields["logs"] = [][]*types.Log{}
@@ -1647,6 +1758,15 @@ func (s *PublicTransactionPoolAPI) sign(addr common.Address, tx *types.Transacti
 
 // SendTxArgs represents the arguments to sumbit a new transaction into the transaction pool.
 type SendTxArgs struct {
+	Type                 *hexutil.Uint64            `json:"type,omitempty"`
+	BlobVersionedHashes  []ethcommon.Hash           `json:"blobVersionedHashes,omitempty"`
+	MaxFeePerBlobGas     *hexutil.Big               `json:"maxFeePerBlobGas,omitempty"`
+	ChainID              *hexutil.Big               `json:"chainId,omitempty"`
+	AccessList           *eth.AccessList            `json:"accessList,omitempty"`
+	MaxFeePerGas         *hexutil.Big               `json:"maxFeePerGas,omitempty"`
+	MaxPriorityFeePerGas *hexutil.Big               `json:"maxPriorityFeePerGas,omitempty"`
+	AuthorizationList    []eth.SetCodeAuthorization `json:"authorizationList,omitempty"`
+
 	From     common.Address  `json:"from"`
 	To       *common.Address `json:"to"`
 	Gas      *hexutil.Uint64 `json:"gas"`
@@ -1661,7 +1781,82 @@ type SendTxArgs struct {
 
 // setDefaults is a helper function that fills in default values for unspecified tx fields.
 func (args *SendTxArgs) setDefaults(ctx context.Context, b Backend) error {
-	if args.GasPrice == nil {
+	if args.BlobVersionedHashes != nil || args.MaxFeePerBlobGas != nil || (args.Type != nil && *args.Type == eth.BlobTxType) {
+		if b.ChainConfig().BlobBlock == nil {
+			return ethcore.ErrTxTypeNotSupported
+		}
+		return errors.New("submit a signed blob transaction with sidecar via eth_sendRawTransaction")
+	}
+	var fixed bool
+	var base *big.Int
+	if args.To != nil && (args.Input == nil || len(*args.Input) == 0) && (args.Data == nil || len(*args.Data) == 0) &&
+		(args.AccessList == nil || len(*args.AccessList) == 0) && args.AuthorizationList == nil &&
+		b.ChainConfig().IsFixedTransfer(new(big.Int).Add(b.CurrentBlock().Number(), common.Big1)) {
+		state, header, err := b.StateAndHeaderByNumberOrHash(ctx, rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber))
+		if err != nil {
+			return err
+		}
+		if state == nil || header == nil {
+			return errors.New("pending state unavailable for transfer pricing")
+		}
+		fixed = core.IsFixedTransferRecipient(b.ChainConfig(), header.Number, state, args.To)
+		if err := state.Error(); err != nil {
+			return err
+		}
+		base = header.BaseFee
+		if fixed && args.GasPrice == nil {
+			price := (*hexutil.Big)(big.NewInt(params.TransferGasPrice))
+			if args.MaxFeePerGas != nil || args.MaxPriorityFeePerGas != nil || (args.Type != nil && *args.Type == eth.DynamicFeeTxType) {
+				if base == nil {
+					return ethcore.ErrTxTypeNotSupported
+				}
+				if args.MaxFeePerGas == nil {
+					args.MaxFeePerGas = price
+				}
+				if args.MaxPriorityFeePerGas == nil {
+					args.MaxPriorityFeePerGas = price
+				}
+			} else {
+				args.GasPrice = price
+			}
+		}
+	}
+	if args.Type != nil {
+		var expected hexutil.Uint64
+		switch {
+		case args.AuthorizationList != nil:
+			expected = eth.SetCodeTxType
+		case args.MaxFeePerGas != nil:
+			expected = eth.DynamicFeeTxType
+		case args.AccessList != nil || *args.Type == eth.AccessListTxType:
+			expected = eth.AccessListTxType
+			if args.AccessList == nil {
+				args.AccessList = &eth.AccessList{}
+			}
+		}
+		if *args.Type != expected {
+			return errors.New("transaction type does not match supplied fields")
+		}
+	}
+	if args.ChainID != nil && args.ChainID.ToInt().Cmp(b.ChainConfig().ChainID) != 0 {
+		return types.ErrInvalidChainId
+	}
+	args.ChainID = (*hexutil.Big)(b.ChainConfig().ChainID)
+	if args.MaxFeePerGas != nil || args.MaxPriorityFeePerGas != nil {
+		if args.GasPrice != nil || args.MaxFeePerGas == nil {
+			return errors.New("dynamic fees require maxFeePerGas and exclude gasPrice")
+		}
+		if args.MaxPriorityFeePerGas == nil {
+			args.MaxPriorityFeePerGas = new(hexutil.Big)
+		}
+		if args.MaxPriorityFeePerGas.ToInt().Cmp(args.MaxFeePerGas.ToInt()) > 0 {
+			return ethcore.ErrTipAboveFeeCap
+		}
+	}
+	if args.AuthorizationList != nil && (args.To == nil || len(args.AuthorizationList) == 0 || args.MaxFeePerGas == nil) {
+		return errors.New("set code transaction requires recipient, authorizations and dynamic fees")
+	}
+	if args.GasPrice == nil && args.MaxFeePerGas == nil {
 		price, err := b.SuggestPrice(ctx)
 		if err != nil {
 			return err
@@ -1702,7 +1897,7 @@ func (args *SendTxArgs) setDefaults(ctx context.Context, b Backend) error {
 			input = args.Data
 		}
 		callArgs := CallArgs{
-			From:     &args.From, // From shouldn't be nil
+			From: &args.From, AccessList: args.AccessList, MaxFeePerGas: args.MaxFeePerGas, MaxPriorityFeePerGas: args.MaxPriorityFeePerGas, AuthorizationList: args.AuthorizationList,
 			To:       args.To,
 			GasPrice: args.GasPrice,
 			Value:    args.Value,
@@ -1716,6 +1911,9 @@ func (args *SendTxArgs) setDefaults(ctx context.Context, b Backend) error {
 		args.Gas = &estimated
 		log.Trace("Estimate gas usage automatically", "gas", args.Gas)
 	}
+	if fixed && args.toTransaction().EffectiveGasPrice(base).Cmp(big.NewInt(params.TransferGasPrice)) != 0 {
+		return core.ErrTransferPrice
+	}
 	return nil
 }
 
@@ -1725,6 +1923,20 @@ func (args *SendTxArgs) toTransaction() *types.Transaction {
 		input = *args.Input
 	} else if args.Data != nil {
 		input = *args.Data
+	}
+	var list eth.AccessList
+	if args.AccessList != nil {
+		list = *args.AccessList
+	}
+	to := (*ethcommon.Address)(args.To)
+	if args.AuthorizationList != nil {
+		return types.NewTypedTransaction(&eth.SetCodeTx{ChainID: uint256.MustFromBig(args.ChainID.ToInt()), Nonce: uint64(*args.Nonce), Gas: uint64(*args.Gas), GasFeeCap: uint256.MustFromBig(args.MaxFeePerGas.ToInt()), GasTipCap: uint256.MustFromBig(args.MaxPriorityFeePerGas.ToInt()), To: *to, Value: uint256.MustFromBig(args.Value.ToInt()), Data: input, AccessList: list, AuthList: args.AuthorizationList})
+	}
+	if args.MaxFeePerGas != nil {
+		return types.NewTypedTransaction(&eth.DynamicFeeTx{ChainID: args.ChainID.ToInt(), Nonce: uint64(*args.Nonce), Gas: uint64(*args.Gas), GasFeeCap: args.MaxFeePerGas.ToInt(), GasTipCap: args.MaxPriorityFeePerGas.ToInt(), To: to, Value: args.Value.ToInt(), Data: input, AccessList: list})
+	}
+	if args.AccessList != nil {
+		return types.NewTypedTransaction(&eth.AccessListTx{ChainID: args.ChainID.ToInt(), Nonce: uint64(*args.Nonce), Gas: uint64(*args.Gas), GasPrice: args.GasPrice.ToInt(), To: to, Value: args.Value.ToInt(), Data: input, AccessList: list})
 	}
 	if args.To == nil {
 		return types.NewContractCreation(uint64(*args.Nonce), (*big.Int)(args.Value), uint64(*args.Gas), (*big.Int)(args.GasPrice), input)
@@ -1807,7 +2019,7 @@ func (s *PublicTransactionPoolAPI) FillTransaction(ctx context.Context, args Sen
 	}
 	// Assemble the transaction and obtain rlp
 	tx := args.toTransaction()
-	data, err := rlp.EncodeToBytes(tx)
+	data, err := tx.MarshalBinary()
 	if err != nil {
 		return nil, err
 	}
@@ -1868,7 +2080,11 @@ func (s *PublicTransactionPoolAPI) autoTrans(ctx context.Context, delay int) {
 		noceMap[addrfrom]++
 		log.Debug("AutoTrans", "fromIndex", fromIndex, "nonce", txNonce)
 		amount := 20000000000000000 //+ tmNow //balanceFrom.Uint64() / 1000
-		tx := types.NewTransaction(txNonce, addresses[toIndex], big.NewInt(int64(amount)), uint64(21000), big.NewInt(18100000000), []byte{})
+		price := big.NewInt(18100000000)
+		if s.b.ChainConfig().IsFixedTransfer(new(big.Int).Add(s.b.CurrentBlock().Number(), common.Big1)) {
+			price = big.NewInt(params.TransferGasPrice)
+		}
+		tx := types.NewTransaction(txNonce, addresses[toIndex], big.NewInt(int64(amount)), params.TxGas, price, nil)
 
 		signed, err := wallet.SignTx(account, tx, nil)
 		if err != nil {
@@ -1944,7 +2160,7 @@ func (s *PublicTransactionPoolAPI) AutoTransaction(ctx context.Context, run int,
 func (s *PublicTransactionPoolAPI) SendRawTransaction(ctx context.Context, encodedTx hexutil.Bytes) (common.Hash, error) {
 	log.Info("SendRawTransaction")
 	tx := new(types.Transaction)
-	if err := rlp.DecodeBytes(encodedTx, tx); err != nil {
+	if err := tx.UnmarshalBinary(encodedTx); err != nil {
 		return common.Hash{}, err
 	}
 	return SubmitTransaction(ctx, s.b, tx, true)
@@ -1988,8 +2204,8 @@ func (s *PublicTransactionPoolAPI) SignTransaction(ctx context.Context, args Sen
 	if args.Gas == nil {
 		return nil, fmt.Errorf("gas not specified")
 	}
-	if args.GasPrice == nil {
-		return nil, fmt.Errorf("gasPrice not specified")
+	if args.GasPrice == nil && args.MaxFeePerGas == nil {
+		return nil, fmt.Errorf("gasPrice or maxFeePerGas required")
 	}
 	if args.Nonce == nil {
 		return nil, fmt.Errorf("nonce not specified")
@@ -1998,14 +2214,14 @@ func (s *PublicTransactionPoolAPI) SignTransaction(ctx context.Context, args Sen
 		return nil, err
 	}
 	// Before actually sign the transaction, ensure the transaction fee is reasonable.
-	if err := checkTxFee(args.GasPrice.ToInt(), uint64(*args.Gas), s.b.RPCTxFeeCap()); err != nil {
+	if err := checkTxFee(args.feeCap(), uint64(*args.Gas), s.b.RPCTxFeeCap()); err != nil {
 		return nil, err
 	}
 	tx, err := s.sign(args.From, args.toTransaction())
 	if err != nil {
 		return nil, err
 	}
-	data, err := rlp.EncodeToBytes(tx)
+	data, err := tx.MarshalBinary()
 	if err != nil {
 		return nil, err
 	}
@@ -2303,5 +2519,276 @@ func (s *PublicPowCandidateAPI) Content() []RPCCandidate {
 		result = append(result, rpcCandidate)
 	}
 
+	return result
+}
+
+func (args *SendTxArgs) feeCap() *big.Int {
+	if args.MaxFeePerGas != nil {
+		return args.MaxFeePerGas.ToInt()
+	}
+	return args.GasPrice.ToInt()
+}
+
+type callMessage struct {
+	types.Message
+	opts ethcore.Message
+}
+
+func (m callMessage) CallOptions() *ethcore.Message { return &m.opts }
+
+func (a *CallArgs) executionMessage(cap uint64, h *types.Header, c *params.ChainConfig) (core.Message, error) {
+	if a.Data != nil && a.Input != nil && !bytes.Equal(*a.Data, *a.Input) {
+		return nil, errors.New("data and input differ")
+	}
+	msg := callMessage{Message: a.ToMessage(cap)}
+	if a.AccessList != nil {
+		if !c.IsBerlin(h.Number) {
+			return nil, ethcore.ErrTxTypeNotSupported
+		}
+		msg.opts.AccessList = *a.AccessList
+	}
+	if a.MaxFeePerGas != nil || a.MaxPriorityFeePerGas != nil {
+		if !c.IsLondon(h.Number) {
+			return nil, ethcore.ErrTxTypeNotSupported
+		}
+		if a.GasPrice != nil || a.MaxFeePerGas == nil {
+			return nil, errors.New("dynamic fees require maxFeePerGas and exclude gasPrice")
+		}
+		msg.opts.GasFeeCap = uint256.MustFromBig(a.MaxFeePerGas.ToInt())
+		msg.opts.GasTipCap = new(uint256.Int)
+		if a.MaxPriorityFeePerGas != nil {
+			msg.opts.GasTipCap = uint256.MustFromBig(a.MaxPriorityFeePerGas.ToInt())
+		}
+	}
+	if a.BlobVersionedHashes != nil || a.MaxFeePerBlobGas != nil {
+		if !c.IsBlob(h.Number) || a.MaxFeePerBlobGas == nil || len(a.BlobVersionedHashes) == 0 || a.AuthorizationList != nil {
+			return nil, errors.New("invalid blob call")
+		}
+		msg.opts.BlobHashes = a.BlobVersionedHashes
+		msg.opts.BlobGasFeeCap = uint256.MustFromBig(a.MaxFeePerBlobGas.ToInt())
+	}
+	if a.AuthorizationList != nil {
+		if !c.IsPrague(h.Number) {
+			return nil, ethcore.ErrTxTypeNotSupported
+		}
+		msg.opts.SetCodeAuthorizations = a.AuthorizationList
+	}
+	return msg, nil
+}
+
+// Config is the height-based PoW variant of EIP-7910. No wall-clock time
+// can be promised for a future transaction height.
+func (s *PublicEthereumAPI) Config(ctx context.Context) (map[string]interface{}, error) {
+	c := s.b.ChainConfig()
+	genesis, err := s.b.HeaderByNumber(ctx, 0)
+	if err != nil {
+		return nil, err
+	}
+	if genesis == nil {
+		return nil, errors.New("missing genesis")
+	}
+	head := s.b.CurrentBlock().Number()
+	heights := []*big.Int{new(big.Int), c.IstanbulBlock, c.EIP2565Block, c.FixedTransferBlock, c.BerlinBlock, c.LondonBlock, c.ShanghaiBlock, c.CancunBlock, c.PragueBlock, c.OsakaBlock, c.BPO1Block, c.BPO2Block, c.AmsterdamBlock}
+	var current, next, last *big.Int
+	for _, n := range heights {
+		if n == nil {
+			continue
+		}
+		if n.Cmp(head) <= 0 {
+			current = n
+			continue
+		}
+		if next == nil {
+			next = n
+		}
+		last = n
+	}
+	configAt := func(n *big.Int) interface{} {
+		if n == nil {
+			return nil
+		}
+		cfg := c.ExecutionConfig(n)
+		id := forkid.IDAt(c, genesis.Hash(), n.Uint64())
+		precompiles := make(map[string]ethcommon.Address)
+		for addr, p := range ethvm.ActivePrecompiledContracts(cfg.Rules(n, c.IsShanghai(n), 0)) {
+			precompiles[p.Name()] = addr
+		}
+		contracts := make(map[string]ethcommon.Address)
+		if c.IsPrague(n) {
+			contracts["HISTORY_STORAGE_ADDRESS"] = ethparams.HistoryStorageAddress
+		}
+		var blobs interface{}
+		if schedule := cfg.BlobScheduleConfig; schedule != nil {
+			switch {
+			case cfg.IsBPO2(n, 0):
+				blobs = schedule.BPO2
+			case cfg.IsBPO1(n, 0):
+				blobs = schedule.BPO1
+			case c.IsPrague(n):
+				blobs = schedule.Prague
+			default:
+				blobs = schedule.Cancun
+			}
+		}
+		var activationTime *uint64
+		if n.Cmp(head) <= 0 {
+			if h, err := s.b.HeaderByNumber(ctx, rpc.BlockNumber(n.Uint64())); err == nil && h != nil {
+				seconds := h.Time / 1000
+				activationTime = &seconds
+			}
+		}
+		return map[string]interface{}{
+			"activationBlock": n.Uint64(), "activationTime": activationTime,
+			"blobSchedule": blobs, "chainId": (*hexutil.Big)(c.ChainID),
+			"forkId": hexutil.Bytes(id.Hash[:]), "precompiles": precompiles, "systemContracts": contracts,
+		}
+	}
+	return map[string]interface{}{"current": configAt(current), "next": configAt(next), "last": configAt(last)}, nil
+}
+
+func (s *PublicEthereumAPI) MaxPriorityFeePerGas(ctx context.Context) (*hexutil.Big, error) {
+	price, err := s.b.SuggestPrice(ctx)
+	if err != nil {
+		return nil, err
+	}
+	parent := s.b.CurrentBlock().Header()
+	next := &types.Header{Number: new(big.Int).Add(parent.Number, common.Big1)}
+	next.SetExecutionFees(s.b.ChainConfig(), parent)
+	if next.BaseFee != nil {
+		price = new(big.Int).Sub(price, next.BaseFee)
+		if price.Sign() < 0 {
+			price.SetUint64(0)
+		}
+	}
+	return (*hexutil.Big)(price), nil
+}
+
+func (s *PublicEthereumAPI) BlobBaseFee() *hexutil.Big {
+	return (*hexutil.Big)(s.b.CurrentBlock().Header().BlobFee(s.b.ChainConfig()))
+}
+
+// FeeHistory uses canonical receipts, weighting priority fees by gas consumed.
+// Cypherium exposes the canonical head as the pending block.
+func (s *PublicEthereumAPI) FeeHistory(ctx context.Context, count hexutil.Uint64, newest rpc.BlockNumber, percentiles []float64) (map[string]interface{}, error) {
+	if count == 0 || count > 1024 || len(percentiles) > 100 {
+		return nil, errors.New("invalid fee history range")
+	}
+	for i, p := range percentiles {
+		if p < 0 || p > 100 || (i > 0 && p <= percentiles[i-1]) {
+			return nil, errors.New("invalid reward percentiles")
+		}
+	}
+	end := s.b.CurrentBlock().NumberU64()
+	switch newest {
+	case rpc.LatestBlockNumber, rpc.PendingBlockNumber:
+	default:
+		if newest < 0 || uint64(newest) > end {
+			return nil, errors.New("unknown block")
+		}
+		end = uint64(newest)
+	}
+	first := end + 1 - min(end+1, uint64(count))
+	var fees, blobFees []*hexutil.Big
+	var usage, blobUsage []float64
+	var rewards [][]*hexutil.Big
+	cfg := s.b.ChainConfig()
+	addFees := func(h *types.Header) {
+		base, blob := h.BaseFee, h.BlobFee(cfg)
+		if base == nil {
+			base = new(big.Int)
+		}
+		if blob == nil {
+			blob = new(big.Int)
+		}
+		fees = append(fees, (*hexutil.Big)(base))
+		blobFees = append(blobFees, (*hexutil.Big)(blob))
+	}
+	var prev common.Hash
+	for n := first; n <= end; n++ {
+		h, err := s.b.HeaderByNumber(ctx, rpc.BlockNumber(n))
+		if err != nil {
+			return nil, err
+		}
+		if h == nil || h.GasLimit == 0 || (n != first && h.ParentHash != prev) {
+			return nil, errors.New("fee history unavailable or chain reorganized")
+		}
+		prev = h.Hash()
+		addFees(h)
+		usage = append(usage, float64(h.GasUsed)/float64(h.GasLimit))
+		var ratio float64
+		if cfg.IsBlob(h.Number) && h.BlobGasUsed != nil {
+			limit := eip4844.MaxBlobGasPerBlock(cfg.ExecutionConfig(h.Number), h.Time)
+			if limit > 0 {
+				ratio = float64(*h.BlobGasUsed) / float64(limit)
+			}
+		}
+		blobUsage = append(blobUsage, ratio)
+		if len(percentiles) > 0 {
+			b, err := s.b.BlockByNumber(ctx, rpc.BlockNumber(n))
+			if err != nil {
+				return nil, err
+			}
+			if b == nil || b.Hash() != prev {
+				return nil, errors.New("fee history block unavailable")
+			}
+			receipts, err := s.b.GetReceipts(ctx, prev)
+			if err != nil {
+				return nil, err
+			}
+			if len(receipts) != len(b.Transactions()) {
+				return nil, errors.New("fee history receipts unavailable")
+			}
+			rewards = append(rewards, priorityFees(b, receipts, percentiles))
+		}
+		if n == end {
+			child := &types.Header{Number: new(big.Int).SetUint64(n + 1)}
+			child.SetExecutionFees(cfg, h)
+			addFees(child)
+		}
+	}
+	out := map[string]interface{}{"oldestBlock": hexutil.Uint64(first), "baseFeePerGas": fees, "gasUsedRatio": usage}
+	if cfg.IsBlob(new(big.Int).SetUint64(end)) {
+		out["baseFeePerBlobGas"], out["blobGasUsedRatio"] = blobFees, blobUsage
+	}
+	if len(percentiles) > 0 {
+		out["reward"] = rewards
+	}
+	return out, nil
+}
+
+func priorityFees(b *types.Block, receipts types.Receipts, percentiles []float64) []*hexutil.Big {
+	base := b.Header().BaseFee
+	type sample struct {
+		tip *big.Int
+		gas uint64
+	}
+	data := make([]sample, len(receipts))
+	for i, tx := range b.Transactions() {
+		price := tx.EffectiveGasPrice(base)
+		if base != nil {
+			price.Sub(price, base)
+			if price.Sign() < 0 {
+				// A fixed-price transfer burns at most its entire fee.
+				price.SetUint64(0)
+			}
+		}
+		data[i] = sample{price, receipts[i].GasUsed}
+	}
+	sort.Slice(data, func(i, j int) bool { return data[i].tip.Cmp(data[j].tip) < 0 })
+	result := make([]*hexutil.Big, len(percentiles))
+	var total uint64
+	index := 0
+	for i, p := range percentiles {
+		if len(data) == 0 {
+			result[i] = new(hexutil.Big)
+			continue
+		}
+		target := uint64(float64(b.GasUsed()) * p / 100)
+		for index < len(data)-1 && total+data[index].gas < target {
+			total += data[index].gas
+			index++
+		}
+		result[i] = (*hexutil.Big)(data[index].tip)
+	}
 	return result
 }

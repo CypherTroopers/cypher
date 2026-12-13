@@ -19,12 +19,12 @@ package reconfig
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/cypherium/cypher/common"
-	"github.com/cypherium/cypher/common/math"
 	"github.com/cypherium/cypher/core"
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/params"
@@ -333,20 +333,26 @@ func (s *netService) broadcast(fromAddr string, msg *networkMsg) []error {
 	s.gossipMsg[hash] = hInfo
 	s.muGossip.Unlock()
 
-	mblist := mb.List
-	n := len(mblist)
-	seedIndexs := math.GetRandIntArray(n, n/2+3)
-	addresses := make([]string, 0, len(seedIndexs))
-	for index := range seedIndexs {
-		if mblist[index].Address == "" {
-			continue
+	return s.sendRawDataParallel(gossipTargets(mb.List, s.serverAddress), msg)
+}
+
+// Sample only peers we can send to. Sampling the entire roster and then
+// dropping self could omit a voter even when the fanout covers all peers.
+func gossipTargets(members []*common.Cnode, self string) []string {
+	addresses := make([]string, 0, len(members))
+	for _, member := range members {
+		if member.Address != "" && member.Address != self {
+			addresses = append(addresses, member.Address)
 		}
-		if IsSelf(mblist[index].Address) {
-			continue
-		}
-		addresses = append(addresses, mblist[index].Address)
 	}
-	return s.sendRawDataParallel(addresses, msg)
+	fanout := len(members)/2 + 3
+	if len(addresses) <= fanout {
+		return addresses
+	}
+	rand.Shuffle(len(addresses), func(i, j int) {
+		addresses[i], addresses[j] = addresses[j], addresses[i]
+	})
+	return addresses[:fanout]
 }
 
 func (s *netService) sendRawDataParallel(addresses []string, msg *networkMsg) []error {

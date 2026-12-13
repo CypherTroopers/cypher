@@ -17,6 +17,7 @@
 package p2p
 
 import (
+	"crypto/ecdsa"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -85,10 +86,23 @@ func newNode(id enode.ID, addr string) *enode.Node {
 	return enode.SignNull(&r, id)
 }
 
+// These peers start after capability negotiation. Use the same message
+// pipe as the eth wire tests so closing either end also unblocks ReadMsg.
+type peerTestTransport struct{ *MsgPipeRW }
+
+func (t peerTestTransport) close(error) { t.Close() }
+func (peerTestTransport) doEncHandshake(*ecdsa.PrivateKey, *ecdsa.PublicKey) (*ecdsa.PublicKey, error) {
+	panic("unexpected encryption handshake")
+}
+func (peerTestTransport) doProtoHandshake(*protoHandshake) (*protoHandshake, error) {
+	panic("unexpected protocol handshake")
+}
+
 func testPeer(protos []Protocol) (func(), *conn, *Peer, <-chan error) {
 	fd1, fd2 := net.Pipe()
-	c1 := &conn{fd: fd1, node: newNode(randomID(), ""), transport: newTestTransport(&newkey().PublicKey, fd1)}
-	c2 := &conn{fd: fd2, node: newNode(randomID(), ""), transport: newTestTransport(&newkey().PublicKey, fd2)}
+	left, right := MsgPipe()
+	c1 := &conn{fd: fd1, node: newNode(uintID(1), ""), transport: peerTestTransport{left}}
+	c2 := &conn{fd: fd2, node: newNode(uintID(2), ""), transport: peerTestTransport{right}}
 	for _, p := range protos {
 		c1.caps = append(c1.caps, p.cap())
 		c2.caps = append(c2.caps, p.cap())
@@ -101,7 +115,11 @@ func testPeer(protos []Protocol) (func(), *conn, *Peer, <-chan error) {
 		errc <- err
 	}()
 
-	closer := func() { c2.close(errors.New("close func called")) }
+	closer := func() {
+		c2.close(errors.New("close func called"))
+		fd1.Close()
+		fd2.Close()
+	}
 	return closer, c2, peer, errc
 }
 
@@ -242,7 +260,7 @@ func TestPeerDisconnectRace(t *testing.T) {
 func TestNewPeer(t *testing.T) {
 	name := "nodename"
 	caps := []Cap{{"foo", 2}, {"bar", 3}}
-	id := randomID()
+	id := uintID(1234)
 	p := NewPeer(id, name, caps)
 	if p.ID() != id {
 		t.Errorf("ID mismatch: got %v, expected %v", p.ID(), id)
@@ -310,6 +328,13 @@ func TestMatchProtocols(t *testing.T) {
 			Remote: []Cap{{Version: 4}, {Version: 1}, {Version: 3}, {Version: 2}},
 			Local:  []Protocol{{Version: 2}, {Version: 3}, {Version: 1}},
 			Match:  map[string]protoRW{"": {Protocol: Protocol{Version: 3}}},
+		},
+		{
+			// Use the highest common eth capability, preserving the offsets of
+			// subsequent protocols when eth/69 adds BlockRangeUpdate.
+			Remote: []Cap{{"eth", 66}, {"eth", 69}, {"eth", 68}, {"other", 1}},
+			Local:  []Protocol{{Name: "eth", Version: 69, Length: 18}, {Name: "eth", Version: 68, Length: 17}, {Name: "eth", Version: 66, Length: 17}, {Name: "other", Version: 1}},
+			Match:  map[string]protoRW{"eth": {Protocol: Protocol{Name: "eth", Version: 69}}, "other": {Protocol: Protocol{Name: "other", Version: 1}, offset: 18}},
 		},
 		{
 			// Versions overriding sub-protocol lengths

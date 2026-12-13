@@ -25,6 +25,10 @@ import (
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/params"
+
+	ethcommon "github.com/ethereum/go-ethereum/common"
+	ethcore "github.com/ethereum/go-ethereum/core"
+	ethvm "github.com/ethereum/go-ethereum/core/vm"
 	"github.com/holiman/uint256"
 )
 
@@ -43,6 +47,9 @@ type (
 )
 
 func (evm *EVM) precompile(addr common.Address) (PrecompiledContract, bool) {
+	if evm.chainRules.IsEIP2565 && addr == modExpAddress {
+		return modExpEIP2565, true
+	}
 	var precompiles map[common.Address]PrecompiledContract
 	switch {
 	case evm.chainRules.IsYoloV1:
@@ -92,11 +99,12 @@ type Context struct {
 	GasPrice *big.Int       // Provides information for GASPRICE
 
 	// Block information
-	Coinbase    common.Address // Provides information for COINBASE
-	GasLimit    uint64         // Provides information for GASLIMIT
-	BlockNumber *big.Int       // Provides information for NUMBER
-	Time        *big.Int       // Provides information for TIME
-	Difficulty  *big.Int       // Provides information for DIFFICULTY
+	Coinbase             common.Address // Provides information for COINBASE
+	GasLimit             uint64         // Provides information for GASLIMIT
+	BlockNumber          *big.Int       // Provides information for NUMBER
+	Time                 *big.Int       // Provides information for TIME
+	BaseFee, BlobBaseFee *big.Int
+	Difficulty           *big.Int // Provides information for DIFFICULTY
 }
 
 // EVM is the Ethereum Virtual Machine base object and provides
@@ -109,6 +117,8 @@ type Context struct {
 //
 // The EVM should never be reused and is not thread safe.
 type EVM struct {
+	// Execution is selected once, by transaction block height.
+	Execution *ethvm.EVM
 	// Context provides auxiliary blockchain related information
 	Context
 	// StateDB gives access to the underlying state
@@ -148,6 +158,11 @@ func NewEVM(ctx Context, statedb StateDB, chainConfig *params.ChainConfig, vmCon
 		interpreters: make([]Interpreter, 0, 1),
 	}
 
+	if evm.chainRules.IsBerlin {
+		evm.Execution = evm.newExecutionVM()
+		evm.interpreter = executionInterpreter{evm.Execution}
+		return evm
+	}
 	if chainConfig.IsEWASM(ctx.BlockNumber) {
 		// to be implemented by EVM-C and Wagon PRs.
 		// if vmConfig.EWASMInterpreter != "" {
@@ -176,6 +191,9 @@ func NewEVM(ctx Context, statedb StateDB, chainConfig *params.ChainConfig, vmCon
 // it's safe to be called multiple times.
 func (evm *EVM) Cancel() {
 	atomic.StoreInt32(&evm.abort, 1)
+	if evm.Execution != nil {
+		evm.Execution.Cancel()
+	}
 }
 
 // Cancelled returns true if Cancel has been called
@@ -193,6 +211,11 @@ func (evm *EVM) Interpreter() Interpreter {
 // the necessary steps to create accounts and reverses the state in case of an
 // execution error or failed value transfer.
 func (evm *EVM) Call(caller ContractRef, addr common.Address, input []byte, gas uint64, value *big.Int) (ret []byte, leftOverGas uint64, err error) {
+	if m := evm.Execution; m != nil {
+		m.StateDB.AddAddressToAccessList(ethcommon.Address(addr))
+		ret, left, err := m.Call(ethcommon.Address(caller.Address()), ethcommon.Address(addr), input, ethvm.NewGasBudget(gas, 0), uint256.MustFromBig(value))
+		return ret, left.ExecutionGas, ExecutionError(err)
+	}
 	if evm.vmConfig.NoRecursion && evm.depth > 0 {
 		return nil, gas, nil
 	}
@@ -269,6 +292,10 @@ func (evm *EVM) Call(caller ContractRef, addr common.Address, input []byte, gas 
 // CallCode differs from Call in the sense that it executes the given address'
 // code with the caller as context.
 func (evm *EVM) CallCode(caller ContractRef, addr common.Address, input []byte, gas uint64, value *big.Int) (ret []byte, leftOverGas uint64, err error) {
+	if m := evm.Execution; m != nil {
+		ret, left, err := m.CallCode(ethcommon.Address(caller.Address()), ethcommon.Address(addr), input, ethvm.NewGasBudget(gas, 0), uint256.MustFromBig(value))
+		return ret, left.ExecutionGas, ExecutionError(err)
+	}
 	if evm.vmConfig.NoRecursion && evm.depth > 0 {
 		return nil, gas, nil
 	}
@@ -312,6 +339,11 @@ func (evm *EVM) CallCode(caller ContractRef, addr common.Address, input []byte, 
 // DelegateCall differs from CallCode in the sense that it executes the given address'
 // code with the caller as context and the caller is set to the caller of the caller.
 func (evm *EVM) DelegateCall(caller ContractRef, addr common.Address, input []byte, gas uint64) (ret []byte, leftOverGas uint64, err error) {
+	if m := evm.Execution; m != nil {
+		parent := caller.(*Contract)
+		ret, left, err := m.DelegateCall(ethcommon.Address(parent.Caller()), ethcommon.Address(caller.Address()), ethcommon.Address(addr), input, ethvm.NewGasBudget(gas, 0), uint256.MustFromBig(parent.Value()))
+		return ret, left.ExecutionGas, ExecutionError(err)
+	}
 	if evm.vmConfig.NoRecursion && evm.depth > 0 {
 		return nil, gas, nil
 	}
@@ -346,6 +378,11 @@ func (evm *EVM) DelegateCall(caller ContractRef, addr common.Address, input []by
 // Opcodes that attempt to perform such modifications will result in exceptions
 // instead of performing the modifications.
 func (evm *EVM) StaticCall(caller ContractRef, addr common.Address, input []byte, gas uint64) (ret []byte, leftOverGas uint64, err error) {
+	if m := evm.Execution; m != nil {
+		m.StateDB.AddAddressToAccessList(ethcommon.Address(addr))
+		ret, left, err := m.StaticCall(ethcommon.Address(caller.Address()), ethcommon.Address(addr), input, ethvm.NewGasBudget(gas, 0))
+		return ret, left.ExecutionGas, ExecutionError(err)
+	}
 	if evm.vmConfig.NoRecursion && evm.depth > 0 {
 		return nil, gas, nil
 	}
@@ -483,6 +520,10 @@ func (evm *EVM) create(caller ContractRef, codeAndHash *codeAndHash, gas uint64,
 
 // Create creates a new contract using code as deployment code.
 func (evm *EVM) Create(caller ContractRef, code []byte, gas uint64, value *big.Int) (ret []byte, contractAddr common.Address, leftOverGas uint64, err error) {
+	if m := evm.Execution; m != nil {
+		ret, addr, left, err := m.Create(ethcommon.Address(caller.Address()), code, ethvm.NewGasBudget(gas, 0), uint256.MustFromBig(value))
+		return ret, common.Address(addr), left.ExecutionGas, ExecutionError(err)
+	}
 	contractAddr = crypto.CreateAddress(caller.Address(), evm.StateDB.GetNonce(caller.Address()))
 	return evm.create(caller, &codeAndHash{code: code}, gas, value, contractAddr)
 }
@@ -492,6 +533,10 @@ func (evm *EVM) Create(caller ContractRef, code []byte, gas uint64, value *big.I
 // The different between Create2 with Create is Create2 uses sha3(0xff ++ msg.sender ++ salt ++ sha3(init_code))[12:]
 // instead of the usual sender-and-nonce-hash as the address where the contract is initialized at.
 func (evm *EVM) Create2(caller ContractRef, code []byte, gas uint64, endowment *big.Int, salt *uint256.Int) (ret []byte, contractAddr common.Address, leftOverGas uint64, err error) {
+	if m := evm.Execution; m != nil {
+		ret, addr, left, err := m.Create2(ethcommon.Address(caller.Address()), code, ethvm.NewGasBudget(gas, 0), uint256.MustFromBig(endowment), salt)
+		return ret, common.Address(addr), left.ExecutionGas, ExecutionError(err)
+	}
 	codeAndHash := &codeAndHash{code: code}
 	contractAddr = crypto.CreateAddress2(caller.Address(), common.Hash(salt.Bytes32()), codeAndHash.Hash().Bytes())
 	return evm.create(caller, codeAndHash, gas, endowment, contractAddr)
@@ -499,3 +544,84 @@ func (evm *EVM) Create2(caller ContractRef, code []byte, gas uint64, endowment *
 
 // ChainConfig returns the environment's chain configuration
 func (evm *EVM) ChainConfig() *params.ChainConfig { return evm.chainConfig }
+
+// newExecutionVM uses only the upstream execution layer. Selecting the
+// post-Shanghai instruction set requires a non-nil Random. Supply the actual
+// PoW difficulty word so opcode 0x44 retains its Cypherium meaning.
+func (evm *EVM) newExecutionVM() *ethvm.EVM {
+	cfg := evm.chainConfig.ExecutionConfig(evm.BlockNumber)
+	ctx := ethvm.BlockContext{
+		CanTransfer: ethcore.CanTransfer, Transfer: ethcore.Transfer,
+		GetHash:  func(n uint64) ethcommon.Hash { return ethcommon.Hash(evm.GetHash(n)) },
+		Coinbase: ethcommon.Address(evm.Coinbase), BlockNumber: evm.BlockNumber,
+		GasLimit: evm.GasLimit, Difficulty: evm.Difficulty,
+		BaseFee: evm.BaseFee, BlobBaseFee: evm.BlobBaseFee,
+	}
+	if evm.Time != nil {
+		ctx.Time = evm.Time.Uint64()
+	}
+	if ctx.Difficulty == nil {
+		ctx.Difficulty = new(big.Int)
+	}
+	if ctx.BaseFee == nil {
+		ctx.BaseFee = new(big.Int)
+	}
+	if cfg.BlobScheduleConfig == nil {
+		// Keep the Cancun instruction set even on a chain with no blob market.
+		ctx.BlobBaseFee = new(big.Int)
+	} else if ctx.BlobBaseFee == nil {
+		ctx.BlobBaseFee = big.NewInt(1)
+	}
+	if evm.chainRules.IsShanghai {
+		word := ethcommon.BigToHash(ctx.Difficulty)
+		ctx.Random = &word
+	}
+	state := &executionState{db: evm.StateDB}
+	opts := ethvm.Config{EnablePreimageRecording: evm.vmConfig.EnablePreimageRecording}
+	if evm.vmConfig.Debug && evm.vmConfig.Tracer != nil {
+		opts.Tracer = evm.executionTracer(evm.vmConfig.Tracer)
+	}
+	m := ethvm.NewEVM(ctx, state, cfg, opts)
+	price, _ := uint256.FromBig(evm.GasPrice)
+	if price == nil {
+		price = new(uint256.Int)
+	}
+	m.SetTxContext(ethvm.TxContext{Origin: ethcommon.Address(evm.Origin), GasPrice: price})
+	// Direct runtime calls bypass ApplyMessage. Warm their initial accounts too.
+	rules := m.GetRules()
+	state.Prepare(rules, m.Origin, ctx.Coinbase, nil, ethvm.ActivePrecompiles(rules), nil)
+	return m
+}
+
+// ExecutionError retains the local sentinels used by RPC revert handling.
+func ExecutionError(err error) error {
+	switch err {
+	case ethvm.ErrOutOfGas:
+		return ErrOutOfGas
+	case ethvm.ErrExecutionReverted:
+		return ErrExecutionReverted
+	case ethvm.ErrWriteProtection:
+		return ErrWriteProtection
+	case ethvm.ErrInsufficientBalance:
+		return ErrInsufficientBalance
+	case ethvm.ErrContractAddressCollision:
+		return ErrContractAddressCollision
+	case ethvm.ErrMaxCodeSizeExceeded:
+		return ErrMaxCodeSizeExceeded
+	default:
+		return err
+	}
+}
+
+// executionInterpreter also covers tools that supply an existing call frame.
+type executionInterpreter struct{ m *ethvm.EVM }
+
+func (executionInterpreter) CanRun([]byte) bool { return true }
+
+func (i executionInterpreter) Run(c *Contract, input []byte, readOnly bool) ([]byte, error) {
+	frame := ethvm.NewContract(ethcommon.Address(c.Caller()), ethcommon.Address(c.Address()), uint256.MustFromBig(c.Value()), ethvm.NewGasBudget(c.Gas, 0), nil)
+	frame.SetCallCode(ethcommon.Hash(c.CodeHash), c.Code)
+	out, err := i.m.Run(frame, input, readOnly)
+	c.Gas = frame.Gas.ExecutionGas
+	return out, ExecutionError(err)
+}

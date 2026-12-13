@@ -36,7 +36,6 @@ func TestMessageSignVerify(t *testing.T) {
 	// Create the key.
 	generate := runEthkey(t, "generate", "--lightkdf", keyfile)
 	generate.Expect(`
-!! Unsupported terminal, password will be echoed.
 Password: {{.InputLine "foobar"}}
 Repeat password: {{.InputLine "foobar"}}
 `)
@@ -47,7 +46,6 @@ Repeat password: {{.InputLine "foobar"}}
 	// Sign a message.
 	sign := runEthkey(t, "signmessage", keyfile, message)
 	sign.Expect(`
-!! Unsupported terminal, password will be echoed.
 Password: {{.InputLine "foobar"}}
 `)
 	_, matches = sign.ExpectRegexp(`Signature: ([0-9a-f]+)\n`)

@@ -8,6 +8,10 @@ const (
 	eth63      = 63
 	eth64      = 64
 	eth65      = 65
+	eth66      = 66
+	eth67      = 67
+	eth68      = 68
+	eth69      = 69
 	Istanbul64 = 64
 	Istanbul99 = 99
 	// this istanbul subprotocol will be registered in addition to "eth"
@@ -29,11 +33,12 @@ var (
 		Lengths:  map[uint]uint64{eth64: 17, eth63: 17},
 	}
 
-	// Default: Keep up-to-date with eth/protocol.go
+	// Full set of Cypherium eth capabilities. Each node advertises only
+	// the subset selected by its local protocol stage.
 	EthProtocol = Protocol{
 		Name:     "eth",
-		Versions: []uint{eth64, eth63},
-		Lengths:  map[uint]uint64{eth64: 17, eth63: 17},
+		Versions: []uint{eth69, eth68, eth67, eth66, eth65, eth64, eth63},
+		Lengths:  map[uint]uint64{eth69: 18, eth68: 17, eth67: 17, eth66: 17, eth65: 17, eth64: 17, eth63: 17},
 	}
 
 	NorewardsProtocol = Protocol{

@@ -323,6 +323,9 @@ func (s *stateSync) loop() (err error) {
 	newPeer := make(chan *peerConnection, 1024)
 	peerSub := s.d.peers.SubscribeNewPeers(newPeer)
 	defer peerSub.Unsubscribe()
+	drops := make(chan *peerConnection, 1024)
+	dropSub := s.d.peers.SubscribePeerDrops(drops)
+	defer dropSub.Unsubscribe()
 	defer func() {
 		cerr := s.commit(true)
 		if err == nil {
@@ -335,9 +338,16 @@ func (s *stateSync) loop() (err error) {
 		if err = s.commit(false); err != nil {
 			return err
 		}
+		if !s.d.HasStatePeers() {
+			// Retry from the executed head in full mode. The sync master may
+			// still be a healthy eth/67+ peer, so don't penalise it.
+			return errNoPeers
+		}
 		s.assignTasks()
 		// Tasks assigned, wait for something to happen
 		select {
+		case <-drops:
+			// Check again even when the disconnected peer had no pending work.
 		case <-newPeer:
 			// New peer arrived, try to assign it download tasks
 
@@ -490,7 +500,10 @@ func (s *stateSync) process(req *stateReq) (int, error) {
 		delete(req.tasks, hash)
 	}
 	// Put unfulfilled tasks back into the retry queue
-	npeers := s.d.peers.Len()
+	npeers := s.d.peers.statePeerCount()
+	if npeers == 0 && len(req.tasks) > 0 {
+		return successful, errNoPeers
+	}
 	for hash, task := range req.tasks {
 		// If the node did deliver something, missing items may be due to a protocol
 		// limit or a previous timeout + delayed delivery. Both cases should permit

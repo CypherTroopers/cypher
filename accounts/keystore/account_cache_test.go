@@ -28,28 +28,56 @@ import (
 	"time"
 
 	"github.com/cespare/cp"
-	"github.com/davecgh/go-spew/spew"
 	"github.com/cypherium/cypher/accounts"
 	"github.com/cypherium/cypher/common"
+	"github.com/cypherium/cypher/crypto/bls"
+	"github.com/davecgh/go-spew/spew"
 )
 
 var (
-	cachetestDir, _   = filepath.Abs(filepath.Join("testdata", "keystore"))
+	cachetestDir      string
 	cachetestAccounts = []accounts.Account{
 		{
 			Address: common.HexToAddress("7ef5a6135f1fd6a02593eedc869c6d41d934aef8"),
-			URL:     accounts.URL{Scheme: KeyStoreScheme, Path: filepath.Join(cachetestDir, "UTC--2016-03-22T12-57-55.920751759Z--7ef5a6135f1fd6a02593eedc869c6d41d934aef8")},
+			URL:     accounts.URL{Scheme: KeyStoreScheme, Path: "UTC--2016-03-22T12-57-55.920751759Z--7ef5a6135f1fd6a02593eedc869c6d41d934aef8"},
 		},
 		{
 			Address: common.HexToAddress("f466859ead1932d743d622cb74fc058882e8648a"),
-			URL:     accounts.URL{Scheme: KeyStoreScheme, Path: filepath.Join(cachetestDir, "aaa")},
+			URL:     accounts.URL{Scheme: KeyStoreScheme, Path: "aaa"},
 		},
 		{
 			Address: common.HexToAddress("289d485d9771714cce91d3393d764e1311907acc"),
-			URL:     accounts.URL{Scheme: KeyStoreScheme, Path: filepath.Join(cachetestDir, "zzz")},
+			URL:     accounts.URL{Scheme: KeyStoreScheme, Path: "zzz"},
 		},
 	}
 )
+
+func TestMain(m *testing.M) {
+	// Unlocking an account derives a committee key, as in cmd/cypher.
+	if err := bls.Init(bls.CurveFp254BNb); err != nil {
+		panic(err)
+	}
+	dir, err := os.MkdirTemp("", "cypher-account-cache-")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+	cachetestDir = dir
+	// The cache reads only the address. Include invalid and hidden files to
+	// exercise filtering without writing private keys to the checkout.
+	files := map[string]string{"empty": "", "garbage": "invalid", "zero": `{"address":"0"}`, ".hidden": `{"address":"01"}`}
+	for i := range cachetestAccounts {
+		a := &cachetestAccounts[i]
+		files[a.URL.Path] = fmt.Sprintf(`{"address":"%x"}`, a.Address[:])
+		a.URL.Path = filepath.Join(dir, a.URL.Path)
+	}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+			panic(err)
+		}
+	}
+	m.Run()
+}
 
 func TestWatchNewFile(t *testing.T) {
 	t.Parallel()

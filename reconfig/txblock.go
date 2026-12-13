@@ -35,6 +35,9 @@ import (
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/trie"
+
+	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
+	ethparams "github.com/ethereum/go-ethereum/params"
 )
 
 func isRecoverableBlockValidationError(err error) bool {
@@ -103,6 +106,9 @@ func (txS *txService) tryProposalNewKeyBlock(keyblock *types.KeyBlock) ([]byte, 
 
 	block := types.NewBlock(header, nil, nil, nil, new(trie.Trie))
 	block.SetKeyblock(keyblock)
+	if err := core.ValidateExecutionBody(txS.config, block); err != nil {
+		return nil, err
+	}
 
 	log.Info("Generated next keyblock", "block num", block.Number())
 
@@ -142,6 +148,9 @@ func (txS *txService) tryProposalNewBlock(blockType uint8) ([]byte, error) {
 	}
 
 	block := types.NewBlock(header, committedTxes, nil, publicReceipts, new(trie.Trie))
+	if err := core.ValidateExecutionBody(txS.config, block); err != nil {
+		return nil, err
+	}
 
 	log.Info("Generated next block", "block num", block.Number(), "num txes", txCount)
 
@@ -195,23 +204,23 @@ func (txS *txService) verifyTxBlock(txblock *types.Block) error {
 		}
 		return fmt.Errorf("invalid body: %w", err)
 	}
-	/*
-		statedb, _, err := bc.State()
-		if err != nil {
-			retErr = fmt.Errorf("cannot get statedb, error:%s", err.Error())
-			return retErr
+	// Verify the execution result before voting, including EIP-2935
+	// system writes on blocks without user transactions.
+	if bc.Config().IsBerlin(header.Number) {
+		parent := bc.GetBlock(header.ParentHash, blockNum-1)
+		if parent == nil {
+			return consensus.ErrUnknownAncestor
 		}
-		receipts, _, usedGas, err := bc.Processor.Process(txblock, statedb, vm.Config{})
+		statedb, err := bc.StateAt(parent.Root())
 		if err != nil {
-			retErr = fmt.Errorf("cannot get receipts, error:%s", err.Error())
-			return retErr
+			return err
 		}
-		err = bc.Validator.ValidateState(txblock, bc.GetBlockByHash(txblock.ParentHash()), statedb, receipts, usedGas)
+		receipts, _, gas, err := bc.Processor().Process(txblock, statedb, vm.Config{})
 		if err != nil {
-			retErr = fmt.Errorf("Invalid state, error:%s", err.Error())
-			return retErr
+			return fmt.Errorf("invalid execution: %w", err)
 		}
-	*/
+		return bc.Validator().ValidateState(txblock, statedb, receipts, gas)
+	}
 	return nil
 }
 
@@ -237,7 +246,7 @@ func (txS *txService) decideNewBlock(block *types.Block, sig []byte, mask []byte
 	return nil
 }
 
-//-----------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------
 func (txS *txService) procBlockDone(newBlock *types.Block) {
 	log.Info("chainBlockEvent...", "number", newBlock.NumberU64())
 	txS.txPool.RemoveBatch(newBlock.Transactions())
@@ -315,6 +324,8 @@ func (txS *txService) createWork() *work {
 		panic(fmt.Sprint("failed to get parent state: ", err))
 	}
 
+	header.SetExecutionFees(txS.config, parent.Header())
+	core.PrepareExecutionState(txS.config, header, publicState)
 	return &work{
 		config:      txS.config,
 		publicState: publicState,
@@ -364,11 +375,23 @@ func (env *work) commitTransactions(txes *types.TransactionsByPriceAndNonce, bc 
 
 	gp := new(core.GasPool).AddGas(env.header.GasLimit)
 	txCount := 0
-
+	// Reserve space for the header, committee signatures and RLP framing.
+	available := uint64(ethparams.MaxBlockSize - 64*1024)
+	osaka := env.config.IsOsaka(env.header.Number)
+	var blobLimit uint64
+	if env.header.BlobGasUsed != nil {
+		blobLimit = eip4844.MaxBlobGasPerBlock(env.config.ExecutionConfig(env.header.Number), env.header.Time)
+	}
+nextTx:
 	for {
 		tx := txes.Peek()
 		if tx == nil {
 			break
+		}
+		size := uint64(tx.Size()) + 9
+		if (osaka && size > available) || (tx.BlobGas() > 0 && (env.header.BlobGasUsed == nil || *env.header.BlobGasUsed+tx.BlobGas() > blobLimit)) {
+			txes.Pop()
+			continue
 		}
 		if to := tx.To(); to != nil {
 			for _, banned := range params.BlackAddressList {
@@ -377,7 +400,7 @@ func (env *work) commitTransactions(txes *types.TransactionsByPriceAndNonce, bc 
 						"hash", tx.Hash(),
 						"to", banned.Hex())
 					txes.Pop()
-					continue
+					continue nextTx
 				}
 			}
 		}
@@ -386,7 +409,7 @@ func (env *work) commitTransactions(txes *types.TransactionsByPriceAndNonce, bc 
 		if err != nil {
 			log.Warn("Discarding transaction with invalid sender", "hash", tx.Hash(), "err", err)
 			txes.Pop()
-			continue
+			continue nextTx
 		}
 		for _, banned := range params.BlackAddressList {
 			if from == banned {
@@ -394,7 +417,7 @@ func (env *work) commitTransactions(txes *types.TransactionsByPriceAndNonce, bc 
 					"hash", tx.Hash(),
 					"from", banned.Hex())
 				txes.Pop()
-				continue
+				continue nextTx
 			}
 		}
 		env.publicState.Prepare(tx.Hash(), common.Hash{}, txCount)
@@ -408,6 +431,12 @@ func (env *work) commitTransactions(txes *types.TransactionsByPriceAndNonce, bc 
 			txes.Pop() // skip rest of txes from this account
 		default:
 			txCount++
+			if osaka {
+				available -= size
+			}
+			if env.header.BlobGasUsed != nil {
+				*env.header.BlobGasUsed += tx.BlobGas()
+			}
 			committedTxes = append(committedTxes, tx)
 
 			publicReceipts = append(publicReceipts, publicReceipt)

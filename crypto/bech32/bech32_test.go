@@ -293,13 +293,13 @@ func TestCoverage(t *testing.T) {
 	} else {
 		t.Log("Coverage Decode separator '1' at invalid position error case : ok / error :", err)
 	}
-	_, _, err = Decode("a" + string(32) + "1qqqqqq")
+	_, _, err = Decode("a" + "\x20" + "1qqqqqq")
 	if err == nil {
 		t.Errorf("Coverage Decode invalid character human-readable part error case : FAIL")
 	} else {
 		t.Log("Coverage Decode invalid character human-readable part error case : ok / error :", err)
 	}
-	_, _, err = Decode("a" + string(127) + "1qqqqqq")
+	_, _, err = Decode("a" + "\x7f" + "1qqqqqq")
 	if err == nil {
 		t.Errorf("Coverage Decode invalid character human-readable part error case : FAIL")
 	} else {
@@ -352,7 +352,7 @@ func TestCoverage(t *testing.T) {
 	} else {
 		t.Log("Coverage Encode mix case error case : ok / error : ", err)
 	}
-	hrp = string(33) + string(126)
+	hrp = "\x21" + "\x7e"
 	data = make([]int, 90-7-len(hrp))
 	bech32String, err = Encode(hrp, data)
 	if err != nil {
@@ -360,7 +360,7 @@ func TestCoverage(t *testing.T) {
 	} else {
 		t.Log("Coverage Encode normal case : ok / bech32String : ", bech32String)
 	}
-	hrp = string(32) + "c"
+	hrp = "\x20" + "c"
 	data = make([]int, 90-7-len(hrp))
 	bech32String, err = Encode(hrp, data)
 	if err == nil {
@@ -368,7 +368,7 @@ func TestCoverage(t *testing.T) {
 	} else {
 		t.Log("Coverage Encode invalid character human-readable part error case : ok / error : ", err)
 	}
-	hrp = "b" + string(127)
+	hrp = "b" + "\x7f"
 	data = make([]int, 90-7-len(hrp))
 	bech32String, err = Encode(hrp, data)
 	if err == nil {

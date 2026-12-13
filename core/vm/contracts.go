@@ -200,7 +200,14 @@ func (c *dataCopy) Run(in []byte) ([]byte, error) {
 }
 
 // bigModExp implements a native big integer exponential modular operation.
-type bigModExp struct{}
+type bigModExp struct {
+	eip2565 bool
+}
+
+var (
+	modExpAddress = common.BytesToAddress([]byte{5})
+	modExpEIP2565 = &bigModExp{eip2565: true}
+)
 
 var (
 	big0      = big.NewInt(0)
@@ -254,6 +261,19 @@ func (c *bigModExp) RequiredGas(input []byte) uint64 {
 
 	// Calculate the gas cost of the operation
 	gas := new(big.Int).Set(math.BigMax(modLen, baseLen))
+	if c.eip2565 {
+		// EIP-2565 counts 8-byte limbs. Keep the lengths at full precision
+		// until the overflow check, including when rounding up.
+		gas.Add(gas, big.NewInt(7))
+		gas.Rsh(gas, 3)
+		gas.Mul(gas, gas)
+		gas.Mul(gas, math.BigMax(adjExpLen, big1))
+		gas.Div(gas, big.NewInt(3))
+		if !gas.IsUint64() {
+			return math.MaxUint64
+		}
+		return max(gas.Uint64(), 200)
+	}
 	switch {
 	case gas.Cmp(big64) <= 0:
 		gas.Mul(gas, gas)

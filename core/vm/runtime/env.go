@@ -34,6 +34,7 @@ func NewEnv(cfg *Config) *vm.EVM {
 		Difficulty:  cfg.Difficulty,
 		GasLimit:    cfg.GasLimit,
 		GasPrice:    cfg.GasPrice,
+		BaseFee:     cfg.BaseFee, BlobBaseFee: cfg.BlobBaseFee,
 	}
 	log.Info("runtime NewEnv", "GasLimit", context.GasLimit)
 	return vm.NewEVM(context, cfg.State, cfg.ChainConfig, cfg.EVMConfig)

@@ -19,6 +19,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	type Config struct {
 		Genesis                 *core.Genesis `toml:",omitempty"`
 		NetworkId               uint64
+		ProtocolStage           uint64
 		SyncMode                downloader.SyncMode
 		DiscoveryURLs           []string
 		NoPruning               bool
@@ -59,6 +60,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	var enc Config
 	enc.Genesis = c.Genesis
 	enc.NetworkId = c.NetworkId
+	enc.ProtocolStage = c.ProtocolStage
 	enc.SyncMode = c.SyncMode
 	enc.DiscoveryURLs = c.DiscoveryURLs
 	enc.NoPruning = c.NoPruning
@@ -103,6 +105,7 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	type Config struct {
 		Genesis                 *core.Genesis `toml:",omitempty"`
 		NetworkId               *uint64
+		ProtocolStage           *uint64
 		SyncMode                *downloader.SyncMode
 		DiscoveryURLs           []string
 		NoPruning               *bool
@@ -146,6 +149,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.Genesis != nil {
 		c.Genesis = dec.Genesis
+	}
+	if dec.ProtocolStage != nil {
+		c.ProtocolStage = *dec.ProtocolStage
 	}
 	if dec.NetworkId != nil {
 		c.NetworkId = *dec.NetworkId

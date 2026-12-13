@@ -138,17 +138,9 @@ func (e *GenesisMismatchError) Error() string {
 	return fmt.Sprintf("database contains incompatible genesis (have %x, new %x)", e.Stored, e.New)
 }
 
-// SetupGenesisBlock writes or updates the genesis block in db.
-// The block that will be used is:
-//
-//                          genesis == nil       genesis != nil
-//                       +------------------------------------------
-//     db has no genesis |  main-net default  |  genesis
-//     db has genesis    |  from DB           |  genesis (if compatible)
-//
-// The stored chain configuration will be updated if it is compatible (i.e. does not
-// specify a fork block below the local head block). In case of a conflict, the
-// error is a *params.ConfigCompatError and the new, unwritten config is returned.
+// SetupGenesisBlock installs the supplied genesis or opens an existing chain.
+// A conflicting execution schedule returns a *params.ConfigCompatError before
+// the stored configuration or head is changed.
 //
 // The returned chain configuration is never nil.
 func SetupGenesisBlock(db ethdb.Database, genesis *Genesis) (*params.ChainConfig, common.Hash, error) {
@@ -178,26 +170,9 @@ func SetupGenesisBlock(db ethdb.Database, genesis *Genesis) (*params.ChainConfig
 		if err != nil {
 			return genesis.Config, common.Hash{}, err
 		}
-		log.Info("SetupGenesisTxBlock", "block.Hash()", block.Hash(), "genesis.Config", genesis.Config)
-		return genesis.Config, block.Hash(), nil
-	}
-	// We have the genesis block in database(perhaps in ancient database)
-	// but the corresponding state is missing.
-	header := rawdb.ReadHeader(db, stored, 0)
-	if _, err := state.New(header.Root, state.NewDatabaseWithCache(db, 0, ""), nil); err != nil {
-		if genesis == nil {
-			genesis = DefaultGenesisBlock()
-		}
-		// Ensure the stored genesis matches with the given one.
-		hash := genesis.ToBlock(nil).Hash()
-		if hash != stored {
-			return genesis.Config, hash, &GenesisMismatchError{stored, hash}
-		}
-		block, err := genesis.Commit(db)
-		if err != nil {
-			return genesis.Config, hash, err
-		}
-		return genesis.Config, block.Hash(), nil
+		cfg := genesis.configOrDefault(block.Hash())
+		log.Info("SetupGenesisTxBlock", "block.Hash()", block.Hash(), "genesis.Config", cfg)
+		return cfg, block.Hash(), nil
 	}
 	// Check whether the genesis block is already written.
 	if genesis != nil {
@@ -207,27 +182,52 @@ func SetupGenesisBlock(db ethdb.Database, genesis *Genesis) (*params.ChainConfig
 		}
 	}
 	// Get the existing chain configuration.
+	storedcfg := rawdb.ReadChainConfig(db, stored)
+	if storedcfg == nil && genesis == nil && stored == params.MainnetGenesisHash {
+		return params.MainnetChainConfig, stored, errors.New("missing stored chain ID for Cypherium genesis")
+	}
 	newcfg := genesis.configOrDefault(stored)
+	if genesis == nil && storedcfg != nil {
+		if params.IsCypheriumMainnet(storedcfg, stored) {
+			newcfg.GenCommittee = storedcfg.GenCommittee
+			newcfg.TransactionSizeLimit = storedcfg.TransactionSizeLimit
+		} else {
+			newcfg = storedcfg
+		}
+	}
 	if err := newcfg.CheckConfigForkOrder(); err != nil {
 		return newcfg, common.Hash{}, err
 	}
-	storedcfg := rawdb.ReadChainConfig(db, stored)
 	if storedcfg == nil {
 		log.Warn("Found genesis block without chain config")
-		rawdb.WriteChainConfig(db, stored, newcfg)
-		return newcfg, stored, nil
+		storedcfg = new(params.ChainConfig)
 	}
-	// Special case: don't change the existing config of a non-mainnet chain if no new
-	// config is supplied. These chains would get AllProtocolChanges (and a compat error)
-	// if we just continued here.
-	if genesis == nil && stored != params.MainnetGenesisHash {
+	if newcfg != storedcfg {
+		height := rawdb.ReadHeaderNumber(db, rawdb.ReadHeadHeaderHash(db))
+		if height == nil {
+			return newcfg, stored, fmt.Errorf("missing block number for head header hash")
+		}
+		if err := storedcfg.CheckExecutionCompatibility(newcfg, *height); err != nil {
+			return newcfg, stored, err
+		}
+	}
+	// If only the genesis state is missing, rebuild the trie without resetting
+	// the heads of a database that has already imported blocks.
+	header := rawdb.ReadHeader(db, stored, 0)
+	if header == nil {
+		return newcfg, stored, fmt.Errorf("missing genesis header")
+	}
+	if _, err := state.New(header.Root, state.NewDatabaseWithCache(db, 0, ""), nil); err != nil {
+		if genesis == nil {
+			genesis = DefaultGenesisBlock()
+			if hash := genesis.ToBlock(nil).Hash(); hash != stored {
+				return newcfg, hash, &GenesisMismatchError{stored, hash}
+			}
+		}
+		genesis.ToBlock(db)
+	}
+	if newcfg == storedcfg {
 		return storedcfg, stored, nil
-	}
-	// Check config compatibility and write the config. Compatibility errors
-	// are returned to the caller unless we're already at block zero.
-	height := rawdb.ReadHeaderNumber(db, rawdb.ReadHeadHeaderHash(db))
-	if height == nil {
-		return newcfg, stored, fmt.Errorf("missing block number for head header hash")
 	}
 	rawdb.WriteChainConfig(db, stored, newcfg)
 
@@ -236,10 +236,17 @@ func SetupGenesisBlock(db ethdb.Database, genesis *Genesis) (*params.ChainConfig
 
 func (g *Genesis) configOrDefault(ghash common.Hash) *params.ChainConfig {
 	switch {
+	case ghash == params.MainnetGenesisHash && (g == nil || params.IsCypheriumMainnet(g.Config, ghash)):
+		// The distributed genesis contains the committee but no fork blocks.
+		// Use the same execution schedule at init and on subsequent starts.
+		cfg := *params.MainnetChainConfig
+		if g != nil {
+			cfg.GenCommittee = g.Config.GenCommittee
+			cfg.TransactionSizeLimit = g.Config.TransactionSizeLimit
+		}
+		return &cfg
 	case g != nil:
 		return g.Config
-	case ghash == params.MainnetGenesisHash:
-		return params.MainnetChainConfig
 	case ghash == params.RopstenGenesisHash:
 		return params.RopstenChainConfig
 	case ghash == params.RinkebyGenesisHash:
@@ -301,7 +308,7 @@ func (g *Genesis) Commit(db ethdb.Database) (*types.Block, error) {
 	if block.Number().Sign() != 0 {
 		return nil, fmt.Errorf("can't commit genesis block with number > 0")
 	}
-	config := g.Config
+	config := g.configOrDefault(block.Hash())
 	if config == nil {
 		config = params.AllEthashProtocolChanges
 	}

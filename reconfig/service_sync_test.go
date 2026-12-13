@@ -3,13 +3,54 @@ package reconfig
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"sync/atomic"
 	"testing"
 
+	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/consensus"
+	"github.com/cypherium/cypher/core/rawdb"
 	"github.com/cypherium/cypher/core/types"
+	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/reconfig/hotstuff"
 )
+
+func TestTransitionRecipient(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+	bftview.SetCommitteeConfig(db, nil, nil)
+	defer bftview.SetCommitteeConfig(nil, nil, nil)
+	out := &common.Cnode{Public: "out", Address: "127.0.0.1:31001"}
+	other := &common.Cnode{Public: "other", Address: "127.0.0.1:31002"}
+	parent := common.HexToHash("0x1234")
+	if !bftview.WriteCommittee(1, parent, &bftview.Committee{List: []*common.Cnode{out, other}}) {
+		t.Fatal("cannot store previous committee")
+	}
+	key := types.NewKeyBlock(&types.KeyBlockHeader{
+		Number: big.NewInt(2), ParentHash: parent, BlockType: types.PowReconfig, T_Number: 399999,
+	}).WithBody("new", "", out.Public, "", other.Public, "")
+	for _, tc := range []struct {
+		id    string
+		code  uint32
+		tx    uint64
+		allow bool
+	}{
+		{out.Address, hotstuff.MsgPrepare, 400000, true},
+		{out.Address, hotstuff.MsgDecide, 400000, true},
+		{out.Address, hotstuff.MsgDecide, 399999, false},
+		{out.Address, hotstuff.MsgDecide, 400001, false},
+		{out.Address, hotstuff.MsgDecide, 2, false},
+		{out.Address, hotstuff.MsgNewView, 400000, false},
+		{out.Address, hotstuff.MsgVotePrepare, 400000, false},
+		{other.Address, hotstuff.MsgDecide, 400000, false},
+		{"127.0.0.1:31003", hotstuff.MsgDecide, 400000, false},
+	} {
+		got := transitionRecipient(tc.id, &hotstuff.HotstuffMessage{Code: tc.code, Number: tc.tx}, key)
+		if (got != nil) != tc.allow || got != nil && *got != *out {
+			t.Errorf("recipient for %+v = %v", tc, got)
+		}
+	}
+}
 
 func TestCheckViewNumbers(t *testing.T) {
 	tests := []struct {

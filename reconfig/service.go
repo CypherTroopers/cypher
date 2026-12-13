@@ -407,6 +407,27 @@ func (s *Service) OnViewDone(tSign *hotstuff.SignedState) error {
 	return nil
 }
 
+// transitionRecipient resolves a late reply to the outgoing validator.
+// Only the leader's Prepare and Decide for the transition itself belong
+// to the previous committee. Never use a peer-supplied address directly.
+func transitionRecipient(id string, msg *hotstuff.HotstuffMessage, key *types.KeyBlock) *common.Cnode {
+	if msg.Code != hotstuff.MsgPrepare && msg.Code != hotstuff.MsgDecide {
+		return nil
+	}
+	if !key.HasNewNode() || key.NumberU64() == 0 || msg.Number == 0 || msg.Number-1 != key.T_Number() {
+		return nil
+	}
+	previous := bftview.LoadMember(key.NumberU64()-1, key.ParentHash(), true)
+	if previous == nil {
+		return nil
+	}
+	node, _ := previous.Get(id, bftview.ID)
+	if node == nil || node.Public != key.OutPubKey() {
+		return nil
+	}
+	return node
+}
+
 //Write call by hotstuff------------------------------------------------------------------------------------------------
 func (s *Service) Write(id string, data *hotstuff.HotstuffMessage) error {
 	log.Info("Write", "to id", id, "code", hotstuff.ReadableMsgType(data.Code), "ViewId", data.ViewId)
@@ -421,6 +442,9 @@ func (s *Service) Write(id string, data *hotstuff.HotstuffMessage) error {
 		return fmt.Errorf("can't find current committee,id %s", id)
 	}
 	node, _ := mb.Get(id, bftview.ID)
+	if node == nil {
+		node = transitionRecipient(id, data, s.kbc.CurrentBlock())
+	}
 	if node == nil || len(node.Address) < 7 { //1.1.1.1
 		err := fmt.Errorf("can't find id %s in current committee", id)
 		log.Error("Couldn't send", "err", err)
@@ -688,7 +712,9 @@ func (s *Service) saveCommittee(curKeyBlock *types.KeyBlock) {
 	}
 
 	mb, _ = bftview.GetCommittee(newNode, curKeyBlock, false)
-	mb.StoreWithoutCallback(curKeyBlock)
+	if mb != nil {
+		mb.StoreWithoutCallback(curKeyBlock)
+	}
 }
 
 // Update committee by keyblock
@@ -854,8 +880,10 @@ func (s *Service) procBlockDone(block *types.Block) {
 	if keyblock != nil {
 		beKeyBlock = true
 		log.Info("@KeyBlockDone", "number", keyblock.NumberU64(), "T_number", keyblock.T_Number())
-		s.updateCommittee(keyblock)
+		// A new member needs the public roster before updateCommittee
+		// checks membership and fills in the addresses received over RNet.
 		s.saveCommittee(keyblock)
+		s.updateCommittee(keyblock)
 		s.updateCurrentView(block, keyblock, true)
 		s.keyService.clearCandidate(keyblock)
 	} else {

@@ -50,6 +50,7 @@ const (
 	CallValueTransferGas  uint64 = 9000
 	CallNewAccountGas     uint64 = 25000
 	TxGas                 uint64 = 21000
+	TransferGasPrice             = GWei // wei per gas for an ordinary native transfer
 	TxGasContractCreation uint64 = 53000
 	TxDataZeroGas         uint64 = 4
 	QuadCoeffDiv          uint64 = 512

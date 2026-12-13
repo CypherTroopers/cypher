@@ -406,14 +406,18 @@ func (pm *ProtocolManager) handle(p *peer) error {
 	//p.Log().Debug("Ethereum peer connected", "name", p.Name())
 
 	// Execute the Ethereum handshake
+	head := pm.blockchain.CurrentHeader()
+	if p.version >= eth69 {
+		// Advertise complete history, not a header-only fast-sync tip.
+		head = pm.blockchain.CurrentBlock().Header()
+	}
 	var (
 		genesis = pm.blockchain.Genesis()
-		head    = pm.blockchain.CurrentHeader()
 		hash    = head.Hash()
 		number  = head.Number.Uint64()
 		td      = pm.blockchain.GetTd(hash, number)
 	)
-	if err := p.Handshake(pm.networkID, td, hash, genesis.Hash(), forkid.NewID(pm.blockchain), pm.forkFilter); err != nil {
+	if err := p.Handshake(pm.networkID, td, hash, number, genesis.Hash(), forkid.NewID(pm.blockchain), pm.forkFilter); err != nil {
 		p.Log().Trace("Ethereum handshake failed", "err", err)
 		return err
 	}
@@ -438,7 +442,7 @@ func (pm *ProtocolManager) handle(p *peer) error {
 	// If we have a trusted CHT, reject all peers below that (avoid fast sync eclipse)
 	if pm.checkpointHash != (common.Hash{}) {
 		// Request the peer's checkpoint header for chain height/weight validation
-		if err := p.RequestHeadersByNumber(pm.checkpointNumber, 1, 0, false); err != nil {
+		if err := p.request(GetBlockHeadersMsg, &getBlockHeadersData{Origin: hashOrNumber{Number: pm.checkpointNumber}, Amount: 1}, checkpointRequest); err != nil {
 			return err
 		}
 		// Start a timer to disconnect if the peer doesn't reply in time
@@ -456,7 +460,7 @@ func (pm *ProtocolManager) handle(p *peer) error {
 	}
 	// If we have any explicit whitelist block hashes, request them
 	for number := range pm.whitelist {
-		if err := p.RequestHeadersByNumber(number, 1, 0, false); err != nil {
+		if err := p.request(GetBlockHeadersMsg, &getBlockHeadersData{Origin: hashOrNumber{Number: number}, Amount: 1}, whitelistRequest); err != nil {
 			return err
 		}
 	}
@@ -483,12 +487,28 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		return errResp(ErrMsgTooLarge, "%v > %v", msg.Size, protocolMaxMsgSize)
 	}
 	defer msg.Discard()
+	id, req, err := p.unwrap(&msg)
+	if err != nil {
+		return err
+	}
 
 	// Handle the message depending on its contents
 	switch {
 	case msg.Code == StatusMsg:
 		// Status messages should never arrive after the handshake
 		return errResp(ErrExtraStatusMsg, "uncontrolled status message")
+
+	case msg.Code == BlockRangeUpdateMsg && p.version >= eth69:
+		var update blockRange
+		if err := msg.Decode(&update); err != nil {
+			return errResp(ErrDecode, "block range: %v", err)
+		}
+		if err := update.validate(); err != nil {
+			return err
+		}
+		p.lock.Lock()
+		p.served = update
+		p.lock.Unlock()
 
 	// Block header query, collect the requested headers and reply
 	case msg.Code == GetBlockHeadersMsg:
@@ -576,7 +596,7 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 				query.Origin.Number += query.Skip + 1
 			}
 		}
-		return p.SendBlockHeaders(headers)
+		return p.SendBlockHeaders(id, headers)
 
 	case msg.Code == BlockHeadersMsg:
 		// A batch of headers arrived to one of our previous requests
@@ -584,8 +604,18 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		if err := msg.Decode(&headers); err != nil {
 			return errResp(ErrDecode, "msg %v: %v", msg, err)
 		}
-		// If no headers were received, but we're expencting a checkpoint header, consider it that
-		if len(headers) == 0 && p.syncDrop != nil {
+		if p.version >= eth66 && len(headers) > 0 {
+			first := headers[0]
+			if req.origin.Hash != (common.Hash{}) {
+				if first.Hash() != req.origin.Hash {
+					return errors.New("header origin hash mismatch")
+				}
+			} else if first.Number == nil || !first.Number.IsUint64() || first.Number.Uint64() != req.origin.Number {
+				return errors.New("header origin number mismatch")
+			}
+		}
+		checkpoint := p.syncDrop != nil && (p.version < eth66 || req.source == checkpointRequest)
+		if len(headers) == 0 && checkpoint {
 			// Stop the timer either way, decide later to drop or not
 			p.syncDrop.Stop()
 			p.syncDrop = nil
@@ -602,7 +632,7 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		filter := len(headers) == 1
 		if filter {
 			// If it's a potential sync progress check, validate the content and advertised chain weight
-			if p.syncDrop != nil && headers[0].Number.Uint64() == pm.checkpointNumber {
+			if checkpoint && headers[0].Number.Uint64() == pm.checkpointNumber {
 				// Disable the sync drop timer
 				p.syncDrop.Stop()
 				p.syncDrop = nil
@@ -621,8 +651,12 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 				}
 				p.Log().Debug("Whitelist block verified", "number", headers[0].Number.Uint64(), "hash", want)
 			}
-			// Irrelevant of the fork checks, send the header to the fetcher just in case
-			headers = pm.blockFetcher.FilterHeaders(p.id, headers, time.Now())
+			if p.version < eth66 || req.source == fetchRequest {
+				headers = pm.blockFetcher.FilterHeaders(p.id, headers, time.Now())
+			}
+		}
+		if p.version >= eth66 && req.source != downloadRequest {
+			return nil
 		}
 		if len(headers) > 0 || !filter {
 			err := pm.downloader.DeliverHeaders(p.id, headers)
@@ -656,7 +690,7 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 				bytes += len(data)
 			}
 		}
-		return p.SendBlockBodiesRLP(bodies)
+		return p.SendBlockBodiesRLP(id, bodies)
 
 	case msg.Code == BlockBodiesMsg:
 		// A batch of block bodies arrived to one of our previous requests
@@ -674,8 +708,11 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		}
 		// Filter out any explicitly requested bodies, deliver the rest to the downloader
 		filter := len(transactions) > 0 || len(uncles) > 0
-		if filter {
+		if filter && (p.version < eth66 || req.source == fetchRequest) {
 			transactions, uncles = pm.blockFetcher.FilterBodies(p.id, transactions, uncles, time.Now())
+		}
+		if p.version >= eth66 && req.source == fetchRequest {
+			return nil
 		}
 		if len(transactions) > 0 || len(uncles) > 0 || !filter {
 			err := pm.downloader.DeliverBodies(p.id, transactions, uncles)
@@ -720,7 +757,7 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 				bytes += len(entry)
 			}
 		}
-		return p.SendNodeData(data)
+		return p.SendNodeData(id, data)
 
 	case p.version >= eth63 && msg.Code == NodeDataMsg:
 		// A batch of node state data arrived to one of our previous requests
@@ -744,6 +781,7 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 			hash     common.Hash
 			bytes    int
 			receipts []rlp.RawValue
+			total    int
 		)
 		for bytes < softResponseLimit && len(receipts) < downloader.MaxReceiptFetch {
 			// Retrieve the hash of the next block
@@ -760,19 +798,23 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 				}
 			}
 			// If known, encode and queue for response packet
-			if encoded, err := rlp.EncodeToBytes(results); err != nil {
+			if p.version >= eth69 && total+len(results) > maxReceipts69 {
+				break
+			}
+			total += len(results)
+			if encoded, err := encodeReceipts(p.version, results); err != nil {
 				log.Error("Failed to encode receipt", "err", err)
 			} else {
 				receipts = append(receipts, encoded)
 				bytes += len(encoded)
 			}
 		}
-		return p.SendReceiptsRLP(receipts)
+		return p.SendReceiptsRLP(id, receipts)
 
 	case p.version >= eth63 && msg.Code == ReceiptsMsg:
 		// A batch of receipts arrived to one of our previous requests
-		var receipts [][]*types.Receipt
-		if err := msg.Decode(&receipts); err != nil {
+		receipts, err := decodeReceipts(p.version, msg)
+		if err != nil {
 			return errResp(ErrDecode, "msg %v: %v", msg, err)
 		}
 		// Deliver all to the downloader
@@ -798,7 +840,7 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		}
 		for _, block := range unknown {
 			pm.observeHead(block.Number)
-			pm.blockFetcher.Notify(p.id, block.Hash, block.Number, time.Now(), p.RequestOneHeader, p.RequestBodies)
+			pm.blockFetcher.Notify(p.id, block.Hash, block.Number, time.Now(), p.RequestOneHeader, p.requestFetchBodies)
 		}
 
 	case msg.Code == NewBlockMsg:
@@ -839,8 +881,8 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		if atomic.LoadUint32(&pm.acceptTxs) == 0 {
 			break
 		}
-		var hashes []common.Hash
-		if err := msg.Decode(&hashes); err != nil {
+		hashes, err := p.readTxAnnouncements(msg)
+		if err != nil {
 			return errResp(ErrDecode, "msg %v: %v", msg, err)
 		}
 		// Schedule all the unknown hashes for retrieval
@@ -883,7 +925,7 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 				bytes += len(encoded)
 			}
 		}
-		return p.SendPooledTransactionsRLP(hashes, txs)
+		return p.SendPooledTransactionsRLP(id, hashes, txs)
 
 	case msg.Code == TransactionMsg || (msg.Code == PooledTransactionsMsg && p.version >= eth65):
 		// Transactions arrived, make sure we have a valid and fresh chain to handle them
@@ -900,6 +942,23 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 			if tx == nil {
 				return errResp(ErrDecode, "transaction %d is nil", i)
 			}
+			if p.version >= eth68 {
+				if meta, ok := p.announcedTxs.Peek(tx.Hash()); ok {
+					if meta != (txMetadata{tx.Type(), uint32(tx.Size())}) {
+						return errResp(ErrDecode, "transaction %d contradicts announcement", i)
+					}
+					p.announcedTxs.Remove(tx.Hash())
+				}
+			}
+			if p.version >= eth66 && msg.Code == PooledTransactionsMsg {
+				for len(req.txs) > 0 && req.txs[0] != tx.Hash() {
+					req.txs = req.txs[1:]
+				}
+				if len(req.txs) == 0 {
+					return errResp(ErrDecode, "unexpected pooled transaction %d", i)
+				}
+				req.txs = req.txs[1:]
+			}
 			p.MarkTransaction(tx.Hash())
 		}
 		pm.txFetcher.Enqueue(p.id, txs, msg.Code == PooledTransactionsMsg)
@@ -909,6 +968,9 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		if err := msg.Decode(&candidate); err != nil {
 			log.Trace("fail to decode candidate message")
 			return errResp(ErrDecode, "msg %v: %v", msg, err)
+		}
+		if candidate.KeyCandidate == nil || candidate.KeyCandidate.Number == nil {
+			return errResp(ErrCandidate, "missing candidate header or number")
 		}
 		log.Trace("CandidateMsg", "number", candidate.KeyCandidate.Number, "PubKey", candidate.PubKey)
 		if !pm.candidatePool.FoundCandidate(candidate.KeyCandidate.Number, candidate.PubKey) {

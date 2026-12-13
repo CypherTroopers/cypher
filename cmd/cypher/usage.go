@@ -45,6 +45,7 @@ var AppHelpFlagGroups = []flags.FlagGroup{
 			utils.YoloV1Flag,
 			utils.RopstenFlag,
 			utils.SyncModeFlag,
+			utils.EthStageFlag,
 			utils.ExitWhenSyncedFlag,
 			utils.GCModeFlag,
 			utils.TxLookupLimitFlag,

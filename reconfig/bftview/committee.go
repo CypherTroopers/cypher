@@ -436,7 +436,6 @@ func (committee *Committee) Add(r *common.Cnode, leaderIndex int, outAddress str
 		}
 		return nil
 	}
-	return nil
 }
 
 func (committee *Committee) RlpHash() (h common.Hash) {

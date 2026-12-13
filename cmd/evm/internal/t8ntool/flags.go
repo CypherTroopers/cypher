@@ -18,12 +18,69 @@ package t8ntool
 
 import (
 	"fmt"
+	"math/big"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/cypherium/cypher/core/vm"
-	"github.com/cypherium/cypher/tests"
+	"github.com/cypherium/cypher/params"
 	"gopkg.in/urfave/cli.v1"
 )
+
+var forkNames = []string{"Frontier", "Homestead", "EIP150", "EIP158", "Byzantium", "Constantinople", "ConstantinopleFix", "Istanbul", "Berlin", "London", "Shanghai", "Cancun", "Prague", "Osaka"}
+
+// GetChainConfig builds an independent configuration for each vector. The
+// transition tool overrides ChainID, so it must never mutate node defaults.
+func GetChainConfig(spec string) (*params.ChainConfig, []int, error) {
+	parts := strings.Split(spec, "+")
+	name := parts[0]
+	if name == "Petersburg" {
+		name = "ConstantinopleFix"
+	}
+	index := slices.Index(forkNames, name)
+	if index < 0 {
+		return nil, nil, fmt.Errorf("unsupported fork %q", name)
+	}
+	active := func(fork string) *big.Int {
+		if i := slices.Index(forkNames, fork); i >= 0 && i <= index {
+			return new(big.Int)
+		}
+		return nil
+	}
+	c := &params.ChainConfig{
+		ChainID:             big.NewInt(1),
+		HomesteadBlock:      active("Homestead"),
+		EIP150Block:         active("EIP150"),
+		EIP155Block:         active("EIP158"),
+		EIP158Block:         active("EIP158"),
+		ByzantiumBlock:      active("Byzantium"),
+		ConstantinopleBlock: active("Constantinople"),
+		PetersburgBlock:     active("ConstantinopleFix"),
+		IstanbulBlock:       active("Istanbul"),
+		EIP2565Block:        active("Berlin"),
+		BerlinBlock:         active("Berlin"),
+		LondonBlock:         active("London"),
+		ShanghaiBlock:       active("Shanghai"),
+		CancunBlock:         active("Cancun"),
+		PragueBlock:         active("Prague"),
+		OsakaBlock:          active("Osaka"),
+	}
+	// A nil PetersburgBlock inherits ConstantinopleBlock. Keep EIP-1283
+	// enabled throughout a Constantinople-only vector.
+	if name == "Constantinople" {
+		c.PetersburgBlock = new(big.Int).Lsh(big.NewInt(1), 64)
+	}
+	var eips []int
+	for _, s := range parts[1:] {
+		n, err := strconv.Atoi(s)
+		if err != nil || !vm.ValidEip(n) {
+			return nil, nil, fmt.Errorf("invalid EIP %q", s)
+		}
+		eips = append(eips, n)
+	}
+	return c, eips, nil
+}
 
 var (
 	TraceFlag = cli.BoolFlag{
@@ -96,7 +153,7 @@ var (
 			"\n\tAvailable extra eips:"+
 			"\n\t    %v"+
 			"\n\tSyntax <forkname>(+ExtraEip)",
-			strings.Join(tests.AvailableForks(), "\n\t    "),
+			strings.Join(forkNames, "\n\t    "),
 			strings.Join(vm.ActivateableEips(), ", ")),
 		Value: "Istanbul",
 	}

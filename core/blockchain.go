@@ -664,7 +664,9 @@ func (bc *BlockChain) ResetWithGenesisBlock(genesis *types.Block) error {
 	if err := batch.Write(); err != nil {
 		log.Crit("Failed to write genesis block", "err", err)
 	}
-	bc.writeHeadBlock(genesis)
+	if err := bc.writeHeadBlock(genesis); err != nil {
+		return err
+	}
 
 	// Last update all in-memory chain markers
 	bc.genesisBlock = genesis
@@ -715,7 +717,18 @@ func (bc *BlockChain) ExportN(w io.Writer, first uint64, last uint64) error {
 // or if they are on a different side chain.
 //
 // Note, this function assumes that the `mu` mutex is held!
-func (bc *BlockChain) writeHeadBlock(block *types.Block) {
+func (bc *BlockChain) writeHeadBlock(block *types.Block) error {
+	// ProcInsertDone starts the next HotStuff view. Install the key before
+	// publishing the transaction head, including when a stored block becomes
+	// canonical again. A side block must not change committee membership.
+	if block.BlockType() == types.Key_Block {
+		if bc.keyBlockChain == nil {
+			return errors.New("missing key blockchain")
+		}
+		if err := bc.keyBlockChain.InsertBlockFromData(block.KeyInfo()); err != nil {
+			return err
+		}
+	}
 	// If the block is on a side chain or an unknown one, force other heads onto it too
 	updateHeads := rawdb.ReadCanonicalHash(bc.db, block.NumberU64()) != block.Hash()
 
@@ -742,6 +755,7 @@ func (bc *BlockChain) writeHeadBlock(block *types.Block) {
 	}
 	bc.currentBlock.Store(block)
 	headBlockGauge.Update(int64(block.NumberU64()))
+	return nil
 }
 
 // Genesis retrieves the chain's genesis block.
@@ -1427,8 +1441,7 @@ func (bc *BlockChain) writeKnownBlock(block *types.Block) error {
 			return err
 		}
 	}
-	bc.writeHeadBlock(block)
-	return nil
+	return bc.writeHeadBlock(block)
 }
 
 // WriteBlockWithState writes the block and all associated state to the database.
@@ -1570,7 +1583,9 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	}
 	// Set new head.
 	if status == CanonStatTy {
-		bc.writeHeadBlock(block)
+		if err := bc.writeHeadBlock(block); err != nil {
+			return NonStatTy, err
+		}
 	}
 	bc.futureBlocks.Remove(block.Hash())
 
@@ -1942,14 +1957,6 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool, verifySi
 		if err != nil {
 			return it.index, err
 		}
-		//--write keyblock----------------------------------------------------------------------------------------------
-		if block.BlockType() == types.Key_Block {
-			err := bc.keyBlockChain.InsertBlockFromData(block.KeyInfo())
-			if err != nil {
-				return it.index, err
-			}
-		}
-		//------------------------------------------------------------------------------------------------
 		// Update the metrics touched during block commit
 		//accountCommitTimer.Update(statedb.AccountCommits)   // Account commits are complete, we can mark them
 		//storageCommitTimer.Update(statedb.StorageCommits)   // Storage commits are complete, we can mark them
@@ -2257,7 +2264,9 @@ func (bc *BlockChain) reorg(oldBlock, newBlock *types.Block) error {
 	// taking care of the proper incremental order.
 	for i := len(newChain) - 1; i >= 1; i-- {
 		// Insert the block in the canonical way, re-writing history
-		bc.writeHeadBlock(newChain[i])
+		if err := bc.writeHeadBlock(newChain[i]); err != nil {
+			return err
+		}
 
 		// Collect reborn logs due to chain reorg
 		collectLogs(newChain[i].Hash(), false)

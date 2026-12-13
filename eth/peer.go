@@ -17,6 +17,7 @@
 package eth
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/big"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	mapset "github.com/deckarep/golang-set"
+	lru "github.com/hashicorp/golang-lru"
 
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/core/forkid"
@@ -79,9 +81,10 @@ func max(a, b int) int {
 // PeerInfo represents a short summary of the Ethereum sub-protocol metadata known
 // about a connected peer.
 type PeerInfo struct {
-	Version    int      `json:"version"`    // Ethereum protocol version negotiated
-	Difficulty *big.Int `json:"difficulty"` // Total difficulty of the peer's blockchain
-	Head       string   `json:"head"`       // SHA3 hash of the peer's best owned block
+	BlockRange *blockRange `json:"blockRange,omitempty"`
+	Version    int         `json:"version"`    // Ethereum protocol version negotiated
+	Difficulty *big.Int    `json:"difficulty"` // Total difficulty of the peer's blockchain
+	Head       string      `json:"head"`       // SHA3 hash of the peer's best owned block
 }
 
 // propEvent is a block propagation, waiting for its turn in the broadcast queue.
@@ -96,21 +99,27 @@ type peer struct {
 	*p2p.Peer
 	rw p2p.MsgReadWriter
 
-	version  int         // Protocol version negotiated
-	syncDrop *time.Timer // Timed connection dropper if sync progress isn't validated in time
+	version       int // Protocol version negotiated
+	requestMu     sync.Mutex
+	nextRequestID uint64
+	requests      map[uint64]pendingRequest
+	syncDrop      *time.Timer // Timed connection dropper if sync progress isn't validated in time
 
-	head common.Hash
-	td   *big.Int
-	lock sync.RWMutex
+	served       blockRange // History advertised by this peer, protected by lock
+	queuedRanges chan blockRange
+	head         common.Hash
+	td           *big.Int
+	lock         sync.RWMutex
 
 	knownBlocks     mapset.Set        // Set of block hashes known to be known by this peer
 	queuedBlocks    chan *propEvent   // Queue of blocks to broadcast to the peer
 	queuedBlockAnns chan *types.Block // Queue of blocks to announce to the peer
 
-	knownTxs    mapset.Set                           // Set of transaction hashes known to be known by this peer
-	txBroadcast chan []common.Hash                   // Channel used to queue transaction propagation requests
-	txAnnounce  chan []common.Hash                   // Channel used to queue transaction announcement requests
-	getPooledTx func(common.Hash) *types.Transaction // Callback used to retrieve transaction from txpool
+	announcedTxs *lru.Cache                           // Bounded eth/68+ metadata, accessed by the peer reader
+	knownTxs     mapset.Set                           // Set of transaction hashes known to be known by this peer
+	txBroadcast  chan []common.Hash                   // Channel used to queue transaction propagation requests
+	txAnnounce   chan []common.Hash                   // Channel used to queue transaction announcement requests
+	getPooledTx  func(common.Hash) *types.Transaction // Callback used to retrieve transaction from txpool
 
 	term             chan struct{}         // Termination channel to stop the broadcaster
 	knownCandidates  mapset.Set            // Set of candidates hashs known to be known by this peer
@@ -119,14 +128,21 @@ type peer struct {
 }
 
 func newPeer(version int, p *p2p.Peer, rw p2p.MsgReadWriter, getPooledTx func(hash common.Hash) *types.Transaction) *peer {
+	var announced *lru.Cache
+	if version >= eth68 {
+		announced, _ = lru.New(maxQueuedTxAnns)
+	}
 	return &peer{
+		announcedTxs:     announced,
 		Peer:             p,
+		requests:         make(map[uint64]pendingRequest),
 		rw:               rw,
 		version:          version,
 		id:               fmt.Sprintf("%x", p.ID().Bytes()[:8]),
 		knownTxs:         mapset.NewSet(),
 		knownBlocks:      mapset.NewSet(),
 		queuedBlocks:     make(chan *propEvent, maxQueuedBlocks),
+		queuedRanges:     make(chan blockRange, 1),
 		queuedBlockAnns:  make(chan *types.Block, maxQueuedBlockAnns),
 		txBroadcast:      make(chan []common.Hash),
 		txAnnounce:       make(chan []common.Hash),
@@ -145,6 +161,11 @@ func newPeer(version int, p *p2p.Peer, rw p2p.MsgReadWriter, getPooledTx func(ha
 func (p *peer) broadcastBlocks(removePeer func(string)) {
 	for {
 		select {
+		case update := <-p.queuedRanges:
+			if err := p2p.Send(p.rw, BlockRangeUpdateMsg, &update); err != nil {
+				removePeer(p.id)
+				return
+			}
 		case prop := <-p.queuedBlocks:
 			if err := p.SendNewBlock(prop.block, prop.td); err != nil {
 				removePeer(p.id)
@@ -315,13 +336,22 @@ func (p *peer) close() {
 
 // Info gathers and returns a collection of metadata known about a peer.
 func (p *peer) Info() *PeerInfo {
-	hash, td := p.Head()
-
-	return &PeerInfo{
-		Version:    p.version,
-		Difficulty: td,
-		Head:       hash.Hex(),
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	info := &PeerInfo{Version: p.version, Difficulty: new(big.Int).Set(p.td), Head: p.head.Hex()}
+	if p.version >= eth69 {
+		served := p.served
+		info.BlockRange = &served
 	}
+	return info
+}
+
+// EarliestBlock reports the lower bound for body and receipt requests.
+// The upper bound can lag an announced head by up to 32 blocks.
+func (p *peer) EarliestBlock() uint64 {
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	return p.served.EarliestBlock
 }
 
 // Head retrieves a copy of the current head hash and total difficulty of the
@@ -438,7 +468,53 @@ func (p *peer) sendPooledTransactionHashes(hashes []common.Hash) error {
 	for _, hash := range hashes {
 		p.knownTxs.Add(hash)
 	}
-	return p2p.Send(p.rw, NewPooledTransactionHashesMsg, hashes)
+	if p.version < eth68 {
+		return p2p.Send(p.rw, NewPooledTransactionHashesMsg, hashes)
+	}
+	var packet txAnnouncements68
+	for _, hash := range hashes {
+		tx := p.getPooledTx(hash)
+		if tx == nil || !supportedTxType(tx.Type()) {
+			continue // The transaction may have been evicted while queued.
+		}
+		packet.Types = append(packet.Types, tx.Type())
+		packet.Sizes = append(packet.Sizes, uint32(tx.Size()))
+		packet.Hashes = append(packet.Hashes, hash)
+	}
+	if len(packet.Hashes) == 0 {
+		return nil
+	}
+	return p2p.Send(p.rw, NewPooledTransactionHashesMsg, &packet)
+}
+
+func (p *peer) readTxAnnouncements(msg p2p.Msg) ([]common.Hash, error) {
+	if p.version < eth68 {
+		var hashes []common.Hash
+		err := msg.Decode(&hashes)
+		return hashes, err
+	}
+	// A hash, a type byte and a uint32 use at most 39 bytes plus list headers.
+	if msg.Size > 40*maxQueuedTxAnns {
+		return nil, errors.New("oversized transaction announcements")
+	}
+	var packet txAnnouncements68
+	if err := msg.Decode(&packet); err != nil {
+		return nil, err
+	}
+	n := len(packet.Hashes)
+	if n == 0 || n > maxQueuedTxAnns || n != len(packet.Sizes) || n != len(packet.Types) {
+		return nil, errors.New("invalid transaction announcement lengths")
+	}
+	for i, hash := range packet.Hashes {
+		meta := txMetadata{packet.Types[i], packet.Sizes[i]}
+		if meta.size == 0 || meta.size > protocolMaxMsgSize || !supportedTxType(meta.kind) {
+			return nil, fmt.Errorf("invalid transaction announcement at %d", i)
+		}
+		if old, exists, _ := p.announcedTxs.PeekOrAdd(hash, meta); exists && old != meta {
+			return nil, errors.New("conflicting transaction announcement")
+		}
+	}
+	return packet.Hashes, nil
 }
 
 // AsyncSendPooledTransactionHashes queues a list of transactions hashes to eventually
@@ -464,7 +540,7 @@ func (p *peer) AsyncSendPooledTransactionHashes(hashes []common.Hash) {
 //
 // Note, the method assumes the hashes are correct and correspond to the list of
 // transactions being sent.
-func (p *peer) SendPooledTransactionsRLP(hashes []common.Hash, txs []rlp.RawValue) error {
+func (p *peer) SendPooledTransactionsRLP(id uint64, hashes []common.Hash, txs []rlp.RawValue) error {
 	// Mark all the transactions as known, but ensure we don't overflow our limits
 	for p.knownTxs.Cardinality() > max(0, maxKnownTxs-len(hashes)) {
 		p.knownTxs.Pop()
@@ -472,7 +548,7 @@ func (p *peer) SendPooledTransactionsRLP(hashes []common.Hash, txs []rlp.RawValu
 	for _, hash := range hashes {
 		p.knownTxs.Add(hash)
 	}
-	return p2p.Send(p.rw, PooledTransactionsMsg, txs)
+	return p.respond(PooledTransactionsMsg, id, txs)
 }
 
 // SendNewBlockHashes announces the availability of a number of blocks through
@@ -555,88 +631,218 @@ func (p *peer) AsyncSendNewBlock(block *types.Block, td *big.Int) {
 	}
 }
 
+// Only the five request/response pairs defined by EIP-2481 have envelopes.
+// Announcements, block propagation and CandidateMsg retain their own framing.
+type requestSource uint8
+
+const (
+	downloadRequest requestSource = iota
+	fetchRequest
+	checkpointRequest
+	whitelistRequest
+)
+
+type pendingRequest struct {
+	code     uint64
+	source   requestSource
+	deadline time.Time
+	limit    uint64
+	origin   hashOrNumber
+	txs      []common.Hash
+}
+
+func (p *peer) request(code uint64, payload any, source requestSource) error {
+	if code == GetNodeDataMsg && p.version >= eth67 {
+		return errResp(ErrInvalidMsgCode, "eth/%d has no GetNodeData", p.version)
+	}
+	if p.version < eth66 {
+		return p2p.Send(p.rw, code, payload)
+	}
+	now := time.Now()
+	req := pendingRequest{code: code + 1, source: source, deadline: now.Add(2 * time.Minute)}
+	switch q := payload.(type) {
+	case *getBlockHeadersData:
+		req.limit, req.origin = q.Amount, q.Origin
+	case []common.Hash:
+		req.limit = uint64(len(q))
+		if code == GetPooledTransactionsMsg {
+			req.txs = append([]common.Hash(nil), q...)
+		}
+	}
+	p.requestMu.Lock()
+	if len(p.requests) >= 1024 {
+		for id, old := range p.requests {
+			if now.After(old.deadline) {
+				delete(p.requests, id)
+			}
+		}
+		if len(p.requests) >= 1024 {
+			p.requestMu.Unlock()
+			return errors.New("too many pending eth requests")
+		}
+	}
+	p.nextRequestID++
+	id := p.nextRequestID
+	p.requests[id] = req
+	p.requestMu.Unlock()
+	if err := p2p.SendItems(p.rw, code, id, payload); err != nil {
+		p.requestMu.Lock()
+		delete(p.requests, id)
+		p.requestMu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (p *peer) respond(code, id uint64, payload any) error {
+	if code == NodeDataMsg && p.version >= eth67 {
+		return errResp(ErrInvalidMsgCode, "eth/%d has no NodeData", p.version)
+	}
+	if p.version < eth66 {
+		return p2p.Send(p.rw, code, payload)
+	}
+	return p2p.SendItems(p.rw, code, id, payload)
+}
+
+// unwrap validates the envelope, consuming an ID only on a matching response.
+// The remaining reader contains precisely the payload used by the legacy handlers.
+func (p *peer) unwrap(msg *p2p.Msg) (id uint64, req pendingRequest, err error) {
+	if p.version < eth66 {
+		return
+	}
+	switch msg.Code {
+	case GetNodeDataMsg, NodeDataMsg:
+		if p.version >= eth67 {
+			return 0, req, errResp(ErrInvalidMsgCode, "eth/%d has no node data messages", p.version)
+		}
+	case GetBlockHeadersMsg, BlockHeadersMsg, GetBlockBodiesMsg, BlockBodiesMsg,
+		GetReceiptsMsg, ReceiptsMsg, GetPooledTransactionsMsg, PooledTransactionsMsg:
+	default:
+		return
+	}
+	stream := rlp.NewStream(msg.Payload, uint64(msg.Size))
+	n, err := stream.List()
+	if err != nil || rlp.ListSize(n) != uint64(msg.Size) {
+		return 0, req, errResp(ErrDecode, "invalid request envelope")
+	}
+	if id, err = stream.Uint(); err != nil {
+		return 0, req, errResp(ErrDecode, "invalid request ID: %v", err)
+	}
+	raw, err := stream.Raw()
+	if err != nil || stream.ListEnd() != nil {
+		return 0, req, errResp(ErrDecode, "invalid payload for request %d", id)
+	}
+	list, _, err := rlp.SplitList(raw)
+	if err != nil {
+		return 0, req, errResp(ErrDecode, "expected list for request %d", id)
+	}
+	// All paired responses use the even code immediately following the request.
+	if msg.Code%2 == 0 {
+		p.requestMu.Lock()
+		var ok bool
+		req, ok = p.requests[id]
+		if !ok || req.code != msg.Code || time.Now().After(req.deadline) {
+			p.requestMu.Unlock()
+			return 0, req, errResp(ErrDecode, "unexpected response %x for request %d", msg.Code, id)
+		}
+		delete(p.requests, id)
+		p.requestMu.Unlock()
+		count, err := rlp.CountValues(list)
+		if err != nil || uint64(count) > req.limit {
+			return 0, req, errResp(ErrDecode, "invalid response length for request %d", id)
+		}
+	}
+	msg.Payload, msg.Size = bytes.NewReader(raw), uint32(len(raw))
+	return id, req, nil
+}
+
 // SendBlockHeaders sends a batch of block headers to the remote peer.
-func (p *peer) SendBlockHeaders(headers []*types.Header) error {
-	return p2p.Send(p.rw, BlockHeadersMsg, headers)
+func (p *peer) SendBlockHeaders(id uint64, headers []*types.Header) error {
+	return p.respond(BlockHeadersMsg, id, headers)
 }
 
 // SendBlockBodies sends a batch of block contents to the remote peer.
-func (p *peer) SendBlockBodies(bodies []*blockBody) error {
-	return p2p.Send(p.rw, BlockBodiesMsg, blockBodiesData(bodies))
+func (p *peer) SendBlockBodies(id uint64, bodies []*blockBody) error {
+	return p.respond(BlockBodiesMsg, id, blockBodiesData(bodies))
 }
 
 // SendBlockBodiesRLP sends a batch of block contents to the remote peer from
 // an already RLP encoded format.
-func (p *peer) SendBlockBodiesRLP(bodies []rlp.RawValue) error {
-	return p2p.Send(p.rw, BlockBodiesMsg, bodies)
+func (p *peer) SendBlockBodiesRLP(id uint64, bodies []rlp.RawValue) error {
+	return p.respond(BlockBodiesMsg, id, bodies)
 }
 
 // SendNodeDataRLP sends a batch of arbitrary internal data, corresponding to the
 // hashes requested.
-func (p *peer) SendNodeData(data [][]byte) error {
-	return p2p.Send(p.rw, NodeDataMsg, data)
+func (p *peer) SendNodeData(id uint64, data [][]byte) error {
+	return p.respond(NodeDataMsg, id, data)
 }
 
 // SendReceiptsRLP sends a batch of transaction receipts, corresponding to the
 // ones requested from an already RLP encoded format.
-func (p *peer) SendReceiptsRLP(receipts []rlp.RawValue) error {
-	return p2p.Send(p.rw, ReceiptsMsg, receipts)
+func (p *peer) SendReceiptsRLP(id uint64, receipts []rlp.RawValue) error {
+	return p.respond(ReceiptsMsg, id, receipts)
 }
 
 // RequestOneHeader is a wrapper around the header query functions to fetch a
 // single header. It is used solely by the fetcher.
 func (p *peer) RequestOneHeader(hash common.Hash) error {
 	//p.Log().Debug("Fetching single header", "hash", hash)
-	return p2p.Send(p.rw, GetBlockHeadersMsg, &getBlockHeadersData{Origin: hashOrNumber{Hash: hash}, Amount: uint64(1), Skip: uint64(0), Reverse: false})
+	return p.request(GetBlockHeadersMsg, &getBlockHeadersData{Origin: hashOrNumber{Hash: hash}, Amount: 1}, fetchRequest)
 }
 
 // RequestHeadersByHash fetches a batch of blocks' headers corresponding to the
 // specified header query, based on the hash of an origin block.
 func (p *peer) RequestHeadersByHash(origin common.Hash, amount int, skip int, reverse bool) error {
 	//p.Log().Debug("Fetching batch of headers", "count", amount, "fromhash", origin, "skip", skip, "reverse", reverse)
-	return p2p.Send(p.rw, GetBlockHeadersMsg, &getBlockHeadersData{Origin: hashOrNumber{Hash: origin}, Amount: uint64(amount), Skip: uint64(skip), Reverse: reverse})
+	return p.request(GetBlockHeadersMsg, &getBlockHeadersData{Origin: hashOrNumber{Hash: origin}, Amount: uint64(amount), Skip: uint64(skip), Reverse: reverse}, downloadRequest)
 }
 
 // RequestHeadersByNumber fetches a batch of blocks' headers corresponding to the
 // specified header query, based on the number of an origin block.
 func (p *peer) RequestHeadersByNumber(origin uint64, amount int, skip int, reverse bool) error {
 	//p.Log().Debug("Fetching batch of headers", "count", amount, "fromnum", origin, "skip", skip, "reverse", reverse)
-	return p2p.Send(p.rw, GetBlockHeadersMsg, &getBlockHeadersData{Origin: hashOrNumber{Number: origin}, Amount: uint64(amount), Skip: uint64(skip), Reverse: reverse})
+	return p.request(GetBlockHeadersMsg, &getBlockHeadersData{Origin: hashOrNumber{Number: origin}, Amount: uint64(amount), Skip: uint64(skip), Reverse: reverse}, downloadRequest)
+}
+
+func (p *peer) requestFetchBodies(hashes []common.Hash) error {
+	return p.request(GetBlockBodiesMsg, hashes, fetchRequest)
 }
 
 // RequestBodies fetches a batch of blocks' bodies corresponding to the hashes
 // specified.
 func (p *peer) RequestBodies(hashes []common.Hash) error {
 	p.Log().Debug("Fetching batch of block bodies", "count", len(hashes))
-	return p2p.Send(p.rw, GetBlockBodiesMsg, hashes)
+	return p.request(GetBlockBodiesMsg, hashes, downloadRequest)
 }
 
 // RequestNodeData fetches a batch of arbitrary data from a node's known state
 // data, corresponding to the specified hashes.
 func (p *peer) RequestNodeData(hashes []common.Hash) error {
 	//p.Log().Debug("Fetching batch of state data", "count", len(hashes))
-	return p2p.Send(p.rw, GetNodeDataMsg, hashes)
+	return p.request(GetNodeDataMsg, hashes, downloadRequest)
 }
 
 // RequestReceipts fetches a batch of transaction receipts from a remote node.
 func (p *peer) RequestReceipts(hashes []common.Hash) error {
 	//p.Log().Debug("Fetching batch of receipts", "count", len(hashes))
-	return p2p.Send(p.rw, GetReceiptsMsg, hashes)
+	return p.request(GetReceiptsMsg, hashes, downloadRequest)
 }
 
 // RequestTxs fetches a batch of transactions from a remote node.
 func (p *peer) RequestTxs(hashes []common.Hash) error {
 	//p.Log().Debug("Fetching batch of transactions", "count", len(hashes))
-	return p2p.Send(p.rw, GetPooledTransactionsMsg, hashes)
+	return p.request(GetPooledTransactionsMsg, hashes, downloadRequest)
 }
 
 // Handshake executes the eth protocol handshake, negotiating version number,
 // network IDs, difficulties, head and genesis blocks.
-func (p *peer) Handshake(network uint64, td *big.Int, head common.Hash, genesis common.Hash, forkID forkid.ID, forkFilter forkid.Filter) error {
+func (p *peer) Handshake(network uint64, td *big.Int, head common.Hash, number uint64, genesis common.Hash, forkID forkid.ID, forkFilter forkid.Filter) error {
 	// Send out own handshake in a new thread
 	errc := make(chan error, 2)
 
 	var (
+		served   blockRange
 		status63 statusData63 // safe to read after two values have been received from errc
 		status   statusData   // safe to read after two values have been received from errc
 	)
@@ -650,6 +856,15 @@ func (p *peer) Handshake(network uint64, td *big.Int, head common.Hash, genesis 
 				CurrentBlock:    head,
 				GenesisBlock:    genesis,
 			})
+		case p.version >= eth69:
+			err := p2p.Send(p.rw, StatusMsg, &statusData69{
+				ProtocolVersion: uint32(p.version), NetworkID: network, Genesis: genesis,
+				ForkID: forkID, LatestBlock: number, LatestBlockHash: head,
+			})
+			if err == nil {
+				err = p2p.Send(p.rw, PoWHeadMsg, &powHead{Hash: head, TD: td})
+			}
+			errc <- err
 		case p.version >= eth64:
 			errc <- p2p.Send(p.rw, StatusMsg, &statusData{
 				ProtocolVersion: uint32(p.version),
@@ -668,7 +883,7 @@ func (p *peer) Handshake(network uint64, td *big.Int, head common.Hash, genesis 
 		case p.version == eth63:
 			errc <- p.readStatusLegacy(network, &status63, genesis)
 		case p.version >= eth64:
-			errc <- p.readStatus(network, &status, genesis, forkFilter)
+			errc <- p.readStatus(network, &status, &served, genesis, forkFilter)
 		default:
 			panic(fmt.Sprintf("unsupported eth protocol version: %d", p.version))
 		}
@@ -689,7 +904,7 @@ func (p *peer) Handshake(network uint64, td *big.Int, head common.Hash, genesis 
 	case p.version == eth63:
 		p.td, p.head = status63.TD, status63.CurrentBlock
 	case p.version >= eth64:
-		p.td, p.head = status.TD, status.Head
+		p.td, p.head, p.served = status.TD, status.Head, served
 	default:
 		panic(fmt.Sprintf("unsupported eth protocol version: %d", p.version))
 	}
@@ -723,7 +938,7 @@ func (p *peer) readStatusLegacy(network uint64, status *statusData63, genesis co
 	return nil
 }
 
-func (p *peer) readStatus(network uint64, status *statusData, genesis common.Hash, forkFilter forkid.Filter) error {
+func (p *peer) readStatus(network uint64, status *statusData, served *blockRange, genesis common.Hash, forkFilter forkid.Filter) error {
 	msg, err := p.rw.ReadMsg()
 	if err != nil {
 		return err
@@ -735,7 +950,22 @@ func (p *peer) readStatus(network uint64, status *statusData, genesis common.Has
 		return errResp(ErrMsgTooLarge, "%v > %v", msg.Size, protocolMaxMsgSize)
 	}
 	// Decode the handshake and make sure everything matches
-	if err := msg.Decode(&status); err != nil {
+	defer msg.Discard()
+	if p.version >= eth69 {
+		var wire statusData69
+		if err := msg.Decode(&wire); err != nil {
+			return errResp(ErrDecode, "status: %v", err)
+		}
+		*served = blockRange{wire.EarliestBlock, wire.LatestBlock, wire.LatestBlockHash}
+		if err := served.validate(); err != nil {
+			return err
+		}
+		if served.LatestBlock == 0 && served.LatestBlockHash != genesis {
+			return errResp(ErrGenesisMismatch, "wrong genesis head")
+		}
+		status.ProtocolVersion, status.NetworkID = wire.ProtocolVersion, wire.NetworkID
+		status.Genesis, status.ForkID, status.Head = wire.Genesis, wire.ForkID, wire.LatestBlockHash
+	} else if err := msg.Decode(status); err != nil {
 		return errResp(ErrDecode, "msg %v: %v", msg, err)
 	}
 	if status.NetworkID != network {
@@ -749,6 +979,21 @@ func (p *peer) readStatus(network uint64, status *statusData, genesis common.Has
 	}
 	if err := forkFilter(status.ForkID); err != nil {
 		return errResp(ErrForkIDRejected, "%v", err)
+	}
+	if p.version >= eth69 {
+		msg, err := p.rw.ReadMsg()
+		if err != nil {
+			return err
+		}
+		defer msg.Discard()
+		if msg.Code != PoWHeadMsg || msg.Size > 128 {
+			return errResp(ErrDecode, "expected Cypherium PoW head")
+		}
+		var work powHead
+		if err := msg.Decode(&work); err != nil || work.Hash != status.Head || work.TD == nil || work.TD.BitLen() > 100 {
+			return errResp(ErrDecode, "invalid Cypherium PoW head")
+		}
+		status.TD = work.TD
 	}
 	return nil
 }
@@ -772,6 +1017,21 @@ type peerSet struct {
 func newPeerSet() *peerSet {
 	return &peerSet{
 		peers: make(map[string]*peer),
+	}
+}
+
+// announceRange publishes availability only. A height is never a substitute
+// for the TD used by the downloader and NewBlock propagation.
+func (ps *peerSet) announceRange(update blockRange) {
+	ps.lock.RLock()
+	defer ps.lock.RUnlock()
+	for _, p := range ps.peers {
+		if p.version >= eth69 {
+			select {
+			case p.queuedRanges <- update:
+			default:
+			}
+		}
 	}
 }
 

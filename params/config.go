@@ -24,6 +24,8 @@ import (
 
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/crypto"
+
+	ethparams "github.com/ethereum/go-ethereum/params"
 )
 
 // Genesis hashes to enforce below configs on.
@@ -47,7 +49,7 @@ func IsCypheriumMainnet(config *ChainConfig, genesis common.Hash) bool {
 // the chain it belongs to.
 var TrustedCheckpoints = map[common.Hash]*TrustedCheckpoint{
 	MainnetGenesisHash: MainnetTrustedCheckpoint,
-//	CypheriumGenesisHash: CypheriumTrustedCheckpoint,
+	//	CypheriumGenesisHash: CypheriumTrustedCheckpoint,
 	RopstenGenesisHash: RopstenTrustedCheckpoint,
 	RinkebyGenesisHash: RinkebyTrustedCheckpoint,
 	GoerliGenesisHash:  GoerliTrustedCheckpoint,
@@ -56,7 +58,7 @@ var TrustedCheckpoints = map[common.Hash]*TrustedCheckpoint{
 // CheckpointOracles associates each known checkpoint oracles with the genesis hash of
 // the chain it belongs to.
 var CheckpointOracles = map[common.Hash]*CheckpointOracleConfig{
-//	MainnetGenesisHash: MainnetCheckpointOracle,
+	//	MainnetGenesisHash: MainnetCheckpointOracle,
 	RopstenGenesisHash: RopstenCheckpointOracle,
 	RinkebyGenesisHash: RinkebyCheckpointOracle,
 	GoerliGenesisHash:  GoerliCheckpointOracle,
@@ -78,15 +80,26 @@ var (
 		PetersburgBlock:     big.NewInt(182530),
 		IstanbulBlock:       big.NewInt(182530),
 		MuirGlacierBlock:    big.NewInt(182530),
-		Ethash:              new(EthashConfig)}
+		EIP2565Block:        big.NewInt(400000),
+		FixedTransferBlock:  big.NewInt(400000),
+		BerlinBlock:         big.NewInt(400100),
+		LondonBlock:         big.NewInt(400200),
+		ShanghaiBlock:       big.NewInt(400300),
+		CancunBlock:         big.NewInt(400400),
+		BlobBlock:           nil,
+		PragueBlock:         big.NewInt(400500),
+		OsakaBlock:          big.NewInt(400600),
+		AmsterdamBlock:      nil,
+
+		Ethash: new(EthashConfig)}
 
 	// MainnetTrustedCheckpoint contains the light client trusted checkpoint for the main network.
 	MainnetTrustedCheckpoint = &TrustedCheckpoint{
-          SectionIndex: 182, // Block 182,529 section index (182,529 ÷ 1000 ≈ 182)
-          SectionHead:  common.HexToHash("0x32d96527ae12d49f4cd75d4446cece1324dcc4d54d63f48ddbec7596ab7a061b"),
-          CHTRoot:      common.HexToHash("0x997a477225b460cdc2f92a0e6abb16823144af38836254f99a5a4a58aab1e5bd"),
-          BloomRoot:    common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000000"),
-      }
+		SectionIndex: 182, // Block 182,529 section index (182,529 ÷ 1000 ≈ 182)
+		SectionHead:  common.HexToHash("0x32d96527ae12d49f4cd75d4446cece1324dcc4d54d63f48ddbec7596ab7a061b"),
+		CHTRoot:      common.HexToHash("0x997a477225b460cdc2f92a0e6abb16823144af38836254f99a5a4a58aab1e5bd"),
+		BloomRoot:    common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000000"),
+	}
 
 	// RopstenChainConfig contains the chain parameters to run a node on the Ropsten test network.
 	RopstenChainConfig = &ChainConfig{
@@ -235,19 +248,39 @@ var (
 	//
 	// This configuration is intentionally not using keyed fields to force anyone
 	// adding flags to the config to also have to set these fields.
-	AllEthashProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, false, 32, 35, big.NewInt(0), nil, nil, "", false}
+	AllEthashProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0),
+		nil, nil, nil, // Muir Glacier, EIP-2565, fixed transfers
+		nil, nil, nil, nil, nil, nil, nil, // Berlin through Osaka, including optional blobs
+		nil, nil, nil, // BPO1, BPO2, Amsterdam
+		nil, nil, // YOLO, eWASM
+		new(EthashConfig), nil, nil, false, 32, 35, big.NewInt(0), nil, nil, "", false}
 
 	// AllCliqueProtocolChanges contains every protocol change (EIPs) introduced
 	// and accepted by the Ethereum core developers into the Clique consensus.
 	//
 	// This configuration is intentionally not using keyed fields to force anyone
 	// adding flags to the config to also have to set these fields.
-	AllCliqueProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, nil, &CliqueConfig{Period: 0, Epoch: 30000}, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false}
+	AllCliqueProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0),
+		nil, nil, nil, // Muir Glacier, EIP-2565, fixed transfers
+		nil, nil, nil, nil, nil, nil, nil, // Berlin through Osaka, including optional blobs
+		nil, nil, nil, // BPO1, BPO2, Amsterdam
+		nil, nil, // YOLO, eWASM
+		nil, &CliqueConfig{Period: 0, Epoch: 30000}, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false}
 
-	TestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false}
-	TestRules       = TestChainConfig.Rules(new(big.Int))
+	TestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0),
+		nil, nil, nil, // Muir Glacier, EIP-2565, fixed transfers
+		nil, nil, nil, nil, nil, nil, nil, // Berlin through Osaka, including optional blobs
+		nil, nil, nil, // BPO1, BPO2, Amsterdam
+		nil, nil, // YOLO, eWASM
+		new(EthashConfig), nil, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false}
+	TestRules = TestChainConfig.Rules(new(big.Int))
 
-	CypherTestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), nil, nil, nil, new(EthashConfig), nil, nil, true, 64, 32, big.NewInt(0), nil, nil, "", false}
+	CypherTestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0),
+		nil, nil, nil, // Muir Glacier, EIP-2565, fixed transfers
+		nil, nil, nil, nil, nil, nil, nil, // Berlin through Osaka, including optional blobs
+		nil, nil, nil, // BPO1, BPO2, Amsterdam
+		nil, nil, // YOLO, eWASM
+		new(EthashConfig), nil, nil, true, 64, 32, big.NewInt(0), nil, nil, "", false}
 )
 
 // TrustedCheckpoint represents a set of post-processed trie roots (CHT and
@@ -322,6 +355,18 @@ type ChainConfig struct {
 	PetersburgBlock     *big.Int `json:"petersburgBlock,omitempty"`     // Petersburg switch block (nil = same as Constantinople)
 	IstanbulBlock       *big.Int `json:"istanbulBlock,omitempty"`       // Istanbul switch block (nil = no fork, 0 = already on istanbul)
 	MuirGlacierBlock    *big.Int `json:"muirGlacierBlock,omitempty"`    // Eip-2384 (bomb delay) switch block (nil = no fork, 0 = already activated)
+	EIP2565Block        *big.Int `json:"eip2565Block,omitempty"`        // MODEXP repricing at the transaction block height
+	FixedTransferBlock  *big.Int `json:"fixedTransferBlock,omitempty"`
+	BerlinBlock         *big.Int `json:"berlinBlock,omitempty"`
+	LondonBlock         *big.Int `json:"londonBlock,omitempty"`
+	ShanghaiBlock       *big.Int `json:"shanghaiBlock,omitempty"`
+	CancunBlock         *big.Int `json:"cancunBlock,omitempty"`
+	BlobBlock           *big.Int `json:"blobBlock,omitempty"` // nil disables blob transactions independently of Cancun
+	PragueBlock         *big.Int `json:"pragueBlock,omitempty"`
+	OsakaBlock          *big.Int `json:"osakaBlock,omitempty"`
+	BPO1Block           *big.Int `json:"bpo1Block,omitempty"` // optional EIP-7892 parameter-only changes
+	BPO2Block           *big.Int `json:"bpo2Block,omitempty"`
+	AmsterdamBlock      *big.Int `json:"amsterdamBlock,omitempty"`
 
 	YoloV1Block *big.Int `json:"yoloV1Block,omitempty"` // YOLO v1: https://github.com/ethereum/EIPs/pull/2657 (Ephemeral testnet)
 	EWASMBlock  *big.Int `json:"ewasmBlock,omitempty"`  // EWASM switch block (nil = no fork, 0 = already activated)
@@ -389,7 +434,7 @@ func (c *ChainConfig) String() string {
 	default:
 		engine = "unknown"
 	}
-	return fmt.Sprintf("{ChainID: %v Homestead: %v DAO: %v DAOSupport: %v EIP150: %v EIP155: %v EIP158: %v Byzantium: %v HasPrivate: %v Constantinople: %v TransactionSizeLimit: %v MaxCodeSize: %v Petersburg: %v Istanbul: %v, Muir Glacier: %v YOLO v1: %v Engine: %v}",
+	return fmt.Sprintf("{ChainID: %v Homestead: %v DAO: %v DAOSupport: %v EIP150: %v EIP155: %v EIP158: %v Byzantium: %v HasPrivate: %v Constantinople: %v TransactionSizeLimit: %v MaxCodeSize: %v Petersburg: %v Istanbul: %v, Muir Glacier: %v EIP2565: %v FixedTransfer: %v Berlin: %v London: %v Shanghai: %v Cancun: %v Blob: %v Prague: %v Osaka: %v Amsterdam: %v YOLO v1: %v Engine: %v}",
 		c.ChainID,
 		c.HomesteadBlock,
 		c.DAOForkBlock,
@@ -405,7 +450,8 @@ func (c *ChainConfig) String() string {
 		c.PetersburgBlock,
 		c.IstanbulBlock,
 		c.MuirGlacierBlock,
-		c.YoloV1Block,
+		c.EIP2565Block, c.FixedTransferBlock,
+		c.BerlinBlock, c.LondonBlock, c.ShanghaiBlock, c.CancunBlock, c.BlobBlock, c.PragueBlock, c.OsakaBlock, c.AmsterdamBlock, c.YoloV1Block,
 		engine,
 	)
 }
@@ -475,6 +521,21 @@ func (c *ChainConfig) IsPetersburg(num *big.Int) bool {
 func (c *ChainConfig) IsIstanbul(num *big.Int) bool {
 	return isForked(c.IstanbulBlock, num)
 }
+
+// IsEIP2565 reports whether the Berlin MODEXP gas schedule is active.
+func (c *ChainConfig) IsEIP2565(num *big.Int) bool {
+	return isForked(c.EIP2565Block, num)
+}
+
+func (c *ChainConfig) IsFixedTransfer(num *big.Int) bool { return isForked(c.FixedTransferBlock, num) }
+func (c *ChainConfig) IsBlob(num *big.Int) bool          { return c.IsCancun(num) && isForked(c.BlobBlock, num) }
+func (c *ChainConfig) IsBerlin(num *big.Int) bool        { return isForked(c.BerlinBlock, num) }
+func (c *ChainConfig) IsLondon(num *big.Int) bool        { return isForked(c.LondonBlock, num) }
+func (c *ChainConfig) IsShanghai(num *big.Int) bool      { return isForked(c.ShanghaiBlock, num) }
+func (c *ChainConfig) IsCancun(num *big.Int) bool        { return isForked(c.CancunBlock, num) }
+func (c *ChainConfig) IsPrague(num *big.Int) bool        { return isForked(c.PragueBlock, num) }
+func (c *ChainConfig) IsOsaka(num *big.Int) bool         { return isForked(c.OsakaBlock, num) }
+func (c *ChainConfig) IsAmsterdam(num *big.Int) bool     { return isForked(c.AmsterdamBlock, num) }
 
 // IsYoloV1 returns whether num is either equal to the YoloV1 fork block or greater.
 func (c *ChainConfig) IsYoloV1(num *big.Int) bool {
@@ -596,6 +657,12 @@ func isMaxCodeSizeConfigCompatible(c1, c2 *ChainConfig, head *big.Int) (error, *
 // CheckConfigForkOrder checks that we don't "skip" any forks, cypher isn't pluggable enough
 // to guarantee that forks
 func (c *ChainConfig) CheckConfigForkOrder() error {
+	if c.BlobBlock != nil && !configNumEqual(c.BlobBlock, c.CancunBlock) {
+		return errors.New("blobBlock must be nil or match cancunBlock")
+	}
+	if c.BlobBlock == nil && (c.BPO1Block != nil || c.BPO2Block != nil) {
+		return errors.New("blob parameter forks require blobBlock")
+	}
 	type fork struct {
 		name     string
 		block    *big.Int
@@ -613,7 +680,18 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		{name: "petersburgBlock", block: c.PetersburgBlock},
 		{name: "istanbulBlock", block: c.IstanbulBlock},
 		{name: "muirGlacierBlock", block: c.MuirGlacierBlock, optional: true},
-		{name: "yoloV1Block", block: c.YoloV1Block},
+		{name: "eip2565Block", block: c.EIP2565Block, optional: true},
+		{name: "fixedTransferBlock", block: c.FixedTransferBlock, optional: true},
+		{name: "yoloV1Block", block: c.YoloV1Block, optional: true},
+		{name: "berlinBlock", block: c.BerlinBlock},
+		{name: "londonBlock", block: c.LondonBlock},
+		{name: "shanghaiBlock", block: c.ShanghaiBlock},
+		{name: "cancunBlock", block: c.CancunBlock},
+		{name: "pragueBlock", block: c.PragueBlock},
+		{name: "osakaBlock", block: c.OsakaBlock},
+		{name: "bpo1Block", block: c.BPO1Block, optional: true},
+		{name: "bpo2Block", block: c.BPO2Block, optional: true},
+		{name: "amsterdamBlock", block: c.AmsterdamBlock},
 	} {
 		if lastFork.name != "" {
 			// Next one must be higher number
@@ -631,6 +709,33 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		// If it was optional and not set, then ignore it
 		if !cur.optional || cur.block != nil {
 			lastFork = cur
+		}
+	}
+	return nil
+}
+
+// CheckExecutionCompatibility prevents reinterpretation of imported transaction blocks.
+func (c *ChainConfig) CheckExecutionCompatibility(next *ChainConfig, height uint64) error {
+	head := new(big.Int).SetUint64(height)
+	for _, f := range []struct {
+		name       string
+		prev, next *big.Int
+	}{
+		{"EIP-2565", c.EIP2565Block, next.EIP2565Block},
+		{"fixed transfer price", c.FixedTransferBlock, next.FixedTransferBlock},
+		{"Berlin", c.BerlinBlock, next.BerlinBlock},
+		{"London", c.LondonBlock, next.LondonBlock},
+		{"Shanghai", c.ShanghaiBlock, next.ShanghaiBlock},
+		{"Cancun", c.CancunBlock, next.CancunBlock},
+		{"blob transactions", c.BlobBlock, next.BlobBlock},
+		{"Prague", c.PragueBlock, next.PragueBlock},
+		{"Osaka", c.OsakaBlock, next.OsakaBlock},
+		{"BPO1", c.BPO1Block, next.BPO1Block},
+		{"BPO2", c.BPO2Block, next.BPO2Block},
+		{"Amsterdam", c.AmsterdamBlock, next.AmsterdamBlock},
+	} {
+		if isForkIncompatible(f.prev, f.next, head) {
+			return newCompatError(f.name, f.prev, f.next)
 		}
 	}
 	return nil
@@ -700,7 +805,9 @@ type Rules struct {
 	ChainID                                                 *big.Int
 	IsHomestead, IsEIP150, IsEIP155, IsEIP158               bool
 	IsByzantium, IsConstantinople, IsPetersburg, IsIstanbul bool
-	IsYoloV1                                                bool
+	IsBerlin, IsLondon, IsShanghai, IsCancun                bool
+	IsPrague, IsOsaka, IsAmsterdam                          bool
+	IsEIP2565, IsYoloV1                                     bool
 }
 
 // Rules ensures c's ChainID is not nil.
@@ -719,6 +826,47 @@ func (c *ChainConfig) Rules(num *big.Int) Rules {
 		IsConstantinople: c.IsConstantinople(num),
 		IsPetersburg:     c.IsPetersburg(num),
 		IsIstanbul:       c.IsIstanbul(num),
+		IsEIP2565:        c.IsEIP2565(num),
 		IsYoloV1:         c.IsYoloV1(num),
+		IsBerlin:         c.IsBerlin(num),
+		IsLondon:         c.IsLondon(num),
+		IsShanghai:       c.IsShanghai(num),
+		IsCancun:         c.IsCancun(num),
+		IsPrague:         c.IsPrague(num),
+		IsOsaka:          c.IsOsaka(num),
+		IsAmsterdam:      c.IsAmsterdam(num),
 	}
+}
+
+// ExecutionConfig projects transaction heights onto the upstream EVM's
+// timestamp switches. Never use wall time, key-block height or total difficulty.
+func (c *ChainConfig) ExecutionConfig(number *big.Int) *ethparams.ChainConfig {
+	cfg := *ethparams.AllEthashProtocolChanges
+	cfg.ChainID = c.ChainID
+	cfg.HomesteadBlock, cfg.EIP150Block = c.HomesteadBlock, c.EIP150Block
+	cfg.EIP155Block, cfg.EIP158Block, cfg.EIP170Block = c.EIP155Block, c.EIP158Block, c.EIP158Block
+	cfg.ByzantiumBlock, cfg.ConstantinopleBlock = c.ByzantiumBlock, c.ConstantinopleBlock
+	cfg.PetersburgBlock, cfg.IstanbulBlock = c.PetersburgBlock, c.IstanbulBlock
+	cfg.BerlinBlock, cfg.LondonBlock = c.BerlinBlock, c.LondonBlock
+	cfg.BlobScheduleConfig = nil
+	if c.IsBlob(number) {
+		schedule := *ethparams.DefaultBlobSchedule
+		schedule.BPO1, schedule.BPO2 = ethparams.DefaultBPO1BlobConfig, ethparams.DefaultBPO2BlobConfig
+		cfg.BlobScheduleConfig = &schedule
+	}
+	active := func(on bool) *uint64 {
+		if on {
+			return new(uint64)
+		}
+		return nil
+	}
+	cfg.ShanghaiTime = active(c.IsShanghai(number))
+	cfg.CancunTime = active(c.IsCancun(number))
+	cfg.PragueTime = active(c.IsPrague(number))
+	cfg.OsakaTime = active(c.IsOsaka(number))
+	cfg.BPO1Time = active(c.IsBlob(number) && isForked(c.BPO1Block, number))
+	cfg.BPO2Time = active(c.IsBlob(number) && isForked(c.BPO2Block, number))
+	// Amsterdam needs block access lists and a separate state gas budget.
+	// Keep it disabled until the Cypherium block format can carry both.
+	return &cfg
 }

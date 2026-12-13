@@ -24,17 +24,17 @@ const (
 
 // Header represents a block header in the Cypherium blockchain.
 type KeyBlockHeader struct {
-	ParentHash common.Hash `json:"parentHash"       gencodec:"required"`
-	Difficulty *big.Int    `json:"difficulty"       gencodec:"required"`
-	Number     *big.Int    `json:"number"           gencodec:"required"`
-	Time       uint64      `json:"time"  gencodec:"required"`
-	BlockType  uint8       `json:"blockType"              gencodec:"required"`
+	ParentHash common.Hash `json:"parentHash" gencodec:"required"`
+	Difficulty *big.Int    `json:"difficulty" gencodec:"required"`
+	Number     *big.Int    `json:"number" gencodec:"required"`
+	Time       uint64      `json:"time" gencodec:"required"`
+	BlockType  uint8       `json:"blockType" gencodec:"required"`
 
-	MixDigest common.Hash `json:"mixHash"          gencodec:"required"`
-	Nonce     BlockNonce  `json:"nonce"            gencodec:"required"`
+	MixDigest common.Hash `json:"mixHash" gencodec:"required"`
+	Nonce     BlockNonce  `json:"nonce" gencodec:"required"`
 
-	CommitteeHash common.Hash `json:"committeeHash"       gencodec:"required"`
-	T_Number      uint64      `json:"t_Number"  gencodec:"required"`
+	CommitteeHash common.Hash `json:"committeeHash" gencodec:"required"`
+	T_Number      uint64      `json:"t_Number" gencodec:"required"`
 }
 
 // Hash returns the hash of the key header, which is simply the keccak256 hash of its
@@ -77,12 +77,12 @@ type keyBlockBodyMarshaling struct {
 }
 
 type KeyBlockBody struct {
-	LeaderPubKey  string `json:"leaderPubKey"           gencodec:"required"`
-	LeaderAddress string `json:"leaderAddress"           gencodec:"required"`
-	InPubKey      string `json:"inPubKey"            	gencodec:"required"`
-	InAddress     string `json:"inAddress"            gencodec:"required"`
-	OutPubKey     string `json:"outPubKey"            	gencodec:"required"`
-	OutAddress    string `json:"outAddress"            gencodec:"required"`
+	LeaderPubKey  string `json:"leaderPubKey" gencodec:"required"`
+	LeaderAddress string `json:"leaderAddress" gencodec:"required"`
+	InPubKey      string `json:"inPubKey" gencodec:"required"`
+	InAddress     string `json:"inAddress" gencodec:"required"`
+	OutPubKey     string `json:"outPubKey" gencodec:"required"`
+	OutAddress    string `json:"outAddress" gencodec:"required"`
 }
 
 // Block represents an entire block in the Cypherium blockchain.
@@ -112,12 +112,12 @@ type KeyBlocks []*KeyBlock
 
 type extKeyblock struct {
 	Header        *KeyBlockHeader
-	LeaderPubKey  string `json:"leaderPubKey"           gencodec:"required"`
-	LeaderAddress string `json:"leaderAddress"           gencodec:"required"`
-	InPubKey      string `json:"inPubKey"               gencodec:"required"`
-	InAddress     string `json:"inAddress"            gencodec:"required"`
-	OutPubKey     string `json:"outPubKey"              gencodec:"required"`
-	OutAddress    string `json:"outAddress"            gencodec:"required"`
+	LeaderPubKey  string `json:"leaderPubKey" gencodec:"required"`
+	LeaderAddress string `json:"leaderAddress" gencodec:"required"`
+	InPubKey      string `json:"inPubKey" gencodec:"required"`
+	InAddress     string `json:"inAddress" gencodec:"required"`
+	OutPubKey     string `json:"outPubKey" gencodec:"required"`
+	OutAddress    string `json:"outAddress" gencodec:"required"`
 }
 
 // NewBlock creates a new block. The input data is copied,

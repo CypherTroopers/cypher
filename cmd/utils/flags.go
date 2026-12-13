@@ -130,6 +130,11 @@ var (
 		Usage: "Path to the smartcard daemon (pcscd) socket file",
 		Value: pcsclite.PCSCDSockName,
 	}
+	EthStageFlag = cli.Uint64Flag{
+		Name:  "eth.stage",
+		Usage: "Select compatible eth versions (3: 66-69, 2: 64-68, 1: 63-66)",
+		Value: eth.DefaultConfig.ProtocolStage,
+	}
 	NetworkIdFlag = cli.Uint64Flag{
 		Name:  "networkid",
 		Usage: "Network identifier (integer, 1=Frontier, 3=Ropsten, 4=Rinkeby, 5=Görli)",
@@ -1554,6 +1559,12 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *eth.Config) {
 
 	if ctx.GlobalIsSet(SyncModeFlag.Name) {
 		cfg.SyncMode = *GlobalTextMarshaler(ctx, SyncModeFlag.Name).(*downloader.SyncMode)
+	}
+	if ctx.GlobalIsSet(EthStageFlag.Name) {
+		cfg.ProtocolStage = ctx.GlobalUint64(EthStageFlag.Name)
+	}
+	if _, err := eth.ProtocolVersionsForStage(cfg.ProtocolStage); err != nil {
+		Fatalf("%v", err)
 	}
 	if ctx.GlobalIsSet(NetworkIdFlag.Name) {
 		cfg.NetworkId = ctx.GlobalUint64(NetworkIdFlag.Name)

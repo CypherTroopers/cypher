@@ -254,10 +254,10 @@ func (kbc *KeyBlockChain) insert(block *types.KeyBlock) error {
 func (kbc *KeyBlockChain) InsertBlockFromData(data []byte) error {
 	b := types.DecodeToKeyBlock(data)
 	if b == nil {
-		log.Error("InsertBlockFromData DecodeToKeyBlock return nil")
+		return errors.New("cannot decode key block")
 	}
 	_, err := kbc.insert_Chain(types.KeyBlocks{b})
-	if err != nil {
+	if err != nil && kbc.candidatePool != nil {
 		kbc.candidatePool.ClearObsolete(b.Number())
 	}
 	return err
@@ -312,8 +312,6 @@ func (kbc *KeyBlockChain) insert_Chain(chain types.KeyBlocks) (int, error) {
 		case err != nil:
 			kbc.reportBlock(block, err)
 			return i, err
-
-			continue
 		}
 
 		if err := kbc.insert(block); err != nil {

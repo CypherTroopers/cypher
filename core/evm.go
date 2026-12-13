@@ -23,6 +23,7 @@ import (
 	"github.com/cypherium/cypher/consensus"
 	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/core/vm"
+	"github.com/cypherium/cypher/params"
 )
 
 // ChainContext supports retrieving headers and consensus parameters from the
@@ -44,7 +45,14 @@ func NewEVMContext(msg Message, header *types.Header, chain ChainContext, author
 	} else {
 		beneficiary = *author
 	}
+	var blobBaseFee *big.Int
+	if header.ExcessBlobGas != nil {
+		if c, ok := chain.(interface{ Config() *params.ChainConfig }); ok && author == nil {
+			blobBaseFee = header.BlobFee(c.Config())
+		}
+	}
 	return vm.Context{
+		BlobBaseFee: blobBaseFee,
 		CanTransfer: CanTransfer,
 		Transfer:    Transfer,
 		GetHash:     GetHashFn(header, chain),
@@ -54,6 +62,7 @@ func NewEVMContext(msg Message, header *types.Header, chain ChainContext, author
 		Time:        new(big.Int).SetUint64(header.Time),
 		Difficulty:  new(big.Int).Set(header.Difficulty),
 		GasLimit:    header.GasLimit,
+		BaseFee:     header.BaseFee,
 		GasPrice:    new(big.Int).Set(msg.GasPrice()),
 	}
 }

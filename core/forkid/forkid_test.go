@@ -292,17 +292,28 @@ func TestEncoding(t *testing.T) {
 }
 
 func TestCypheriumMainnetLegacyWireID(t *testing.T) {
+	legacyConfig := *params.MainnetChainConfig
+	legacyConfig.EIP2565Block = nil
+	legacyConfig.FixedTransferBlock = nil
+	legacyConfig.BerlinBlock = nil
+	legacyConfig.LondonBlock = nil
+	legacyConfig.ShanghaiBlock = nil
+	legacyConfig.CancunBlock = nil
+	legacyConfig.PragueBlock = nil
+	legacyConfig.OsakaBlock = nil
+	legacyConfig.AmsterdamBlock = nil
+
 	want := ID{Hash: checksumToBytes(0x5705bf8f), Next: 0}
 	for _, head := range []uint64{0, 182529, 182530, 341814} {
-		if have := newIDForChain(params.MainnetChainConfig, params.MainnetGenesisHash, head); have != want {
+		if have := newIDForChain(&legacyConfig, params.MainnetGenesisHash, head); have != want {
 			t.Fatalf("head %d: fork ID mismatch: have %x, want %x", head, have, want)
 		}
 	}
-	filter := newFilterForChain(params.MainnetChainConfig, params.MainnetGenesisHash, func() uint64 { return 341814 })
+	filter := newFilterForChain(&legacyConfig, params.MainnetGenesisHash, func() uint64 { return 341814 })
 	if err := filter(want); err != nil {
 		t.Fatalf("legacy mainnet fork ID rejected: %v", err)
 	}
-	real := newID(params.MainnetChainConfig, params.MainnetGenesisHash, 341814)
+	real := newID(&legacyConfig, params.MainnetGenesisHash, 341814)
 	wantReal := ID{Hash: checksumToBytes(0x14482c7b), Next: 0}
 	if real != wantReal {
 		t.Fatalf("reconstructed mainnet fork ID mismatch: have %x, want %x", real, wantReal)
@@ -325,5 +336,75 @@ func TestCypheriumMainnetLegacyWireID(t *testing.T) {
 	otherChain.ChainID = big.NewInt(16167)
 	if have := newIDForChain(&otherChain, params.MainnetGenesisHash, 0); have.Next != 182530 {
 		t.Fatalf("legacy override leaked to another chain ID: next fork have %d, want 182530", have.Next)
+	}
+}
+
+func TestCypheriumEIP2565WireID(t *testing.T) {
+	cfg, genesis := params.MainnetChainConfig, params.MainnetGenesisHash
+	legacy := *cfg
+	legacy.EIP2565Block = nil
+	legacy.FixedTransferBlock = nil
+	legacy.BerlinBlock = nil
+	legacy.LondonBlock = nil
+	legacy.ShanghaiBlock = nil
+	legacy.CancunBlock = nil
+	legacy.PragueBlock = nil
+	legacy.OsakaBlock = nil
+	legacy.AmsterdamBlock = nil
+
+	head := uint64(399999)
+	oldID := newIDForChain(&legacy, genesis, head)
+	pre := newIDForChain(cfg, genesis, head)
+	post := newIDForChain(cfg, genesis, 400000)
+	if pre != (ID{Hash: checksumToBytes(0x14482c7b), Next: 400000}) ||
+		post != (ID{Hash: checksumToBytes(0xb376bd4d), Next: 400100}) {
+		t.Fatalf("unexpected fork IDs before %v and after %v", pre, post)
+	}
+	filter := newFilterForChain(cfg, genesis, func() uint64 { return head })
+	oldFilter := newFilterForChain(&legacy, genesis, func() uint64 { return head })
+	if oldFilter(pre) != nil || filter(oldID) != nil || filter(post) != nil {
+		t.Fatal("incompatible before activation")
+	}
+	for _, head = range []uint64{400000, 400001} {
+		if filter(oldID) == nil || filter(ID{Hash: pre.Hash}) == nil || oldFilter(post) == nil {
+			t.Fatalf("stale schedule accepted at %d", head)
+		}
+		for _, peerHeight := range []uint64{0, 182530, 399999, 400000, 400001} {
+			if err := filter(newIDForChain(cfg, genesis, peerHeight)); err != nil {
+				t.Fatalf("head %d rejected upgraded peer at %d: %v", head, peerHeight, err)
+			}
+		}
+	}
+}
+
+func TestCypheriumForkIDsThroughOsaka(t *testing.T) {
+	cfg, genesis := params.MainnetChainConfig, params.MainnetGenesisHash
+	head := uint64(400099)
+	filter := newFilterForChain(cfg, genesis, func() uint64 { return head })
+	previous := ID{Hash: checksumToBytes(0xb376bd4d), Next: 420000}
+	if err := filter(previous); err != nil {
+		t.Fatalf("previous Berlin schedule rejected before the split: %v", err)
+	}
+	for _, fork := range []struct {
+		height uint64
+		hash   uint32
+		next   uint64
+	}{
+		{400100, 0x0fc31a25, 400200},
+		{400200, 0xd78af59a, 400300},
+		{400300, 0x1b01ae32, 400400},
+		{400400, 0x967f67e7, 400500},
+		{400500, 0xb3867814, 400600},
+		{400600, 0xb72880fc, 0},
+	} {
+		head = fork.height
+		before := newIDForChain(cfg, genesis, head-1)
+		after := newIDForChain(cfg, genesis, head)
+		if before.Next != head || after.Hash != checksumToBytes(fork.hash) || after.Next != fork.next {
+			t.Fatalf("fork ID at %d: before %v, after %v", head, before, after)
+		}
+		if filter(before) != nil || filter(after) != nil || filter(previous) != ErrRemoteStale {
+			t.Fatalf("wrong peer compatibility at %d", head)
+		}
 	}
 }

@@ -103,6 +103,14 @@ const (
 	GASLIMIT
 	CHAINID     OpCode = 0x46
 	SELFBALANCE OpCode = 0x47
+	CLZ         OpCode = 0x1e
+	BASEFEE     OpCode = 0x48
+	BLOBHASH    OpCode = 0x49
+	BLOBBASEFEE OpCode = 0x4a
+	TLOAD       OpCode = 0x5c
+	TSTORE      OpCode = 0x5d
+	MCOPY       OpCode = 0x5e
+	PUSH0       OpCode = 0x5f
 )
 
 // 0x50 range - 'storage' and execution.
@@ -300,9 +308,14 @@ var opCodeToString = map[OpCode]string{
 	GAS:      "GAS",
 	JUMPDEST: "JUMPDEST",
 
-	BEGINSUB:  "BEGINSUB",
-	JUMPSUB:   "JUMPSUB",
-	RETURNSUB: "RETURNSUB",
+	CLZ:         "CLZ",
+	BASEFEE:     "BASEFEE",
+	BLOBHASH:    "BLOBHASH",
+	BLOBBASEFEE: "BLOBBASEFEE",
+	TLOAD:       "TLOAD",
+	TSTORE:      "TSTORE",
+	MCOPY:       "MCOPY",
+	PUSH0:       "PUSH0",
 
 	// 0x60 range - push.
 	PUSH1:  "PUSH1",
@@ -403,6 +416,15 @@ func (op OpCode) String() string {
 }
 
 var stringToOp = map[string]OpCode{
+	"CLZ":         CLZ,
+	"BASEFEE":     BASEFEE,
+	"BLOBHASH":    BLOBHASH,
+	"BLOBBASEFEE": BLOBBASEFEE,
+	"TLOAD":       TLOAD,
+	"TSTORE":      TSTORE,
+	"MCOPY":       MCOPY,
+	"PUSH0":       PUSH0,
+
 	"STOP":           STOP,
 	"ADD":            ADD,
 	"MUL":            MUL,

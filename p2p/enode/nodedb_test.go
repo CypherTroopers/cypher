@@ -18,6 +18,7 @@ package enode
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"fmt"
 	"io/ioutil"
 	"net"
@@ -27,6 +28,14 @@ import (
 	"testing"
 	"time"
 )
+
+func hexPubkey(h string) *ecdsa.PublicKey {
+	key, err := parsePubkey(h)
+	if err != nil {
+		panic(err)
+	}
+	return key
+}
 
 var keytestID = HexID("51232b8d7821617d2b29b54b81cdefb9b3e9c37d7fd5f63270bcc9e1a6f6a439")
 

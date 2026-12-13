@@ -26,12 +26,12 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/ethdb"
 	"github.com/cypherium/cypher/p2p"
-	"github.com/cypherium/cypher/plugin"
 	"github.com/cypherium/cypher/rpc"
 	"github.com/stretchr/testify/assert"
 )
@@ -455,15 +455,25 @@ func TestWebsocketHTTPOnSamePort_WebsocketRequest(t *testing.T) {
 }
 
 func TestWebsocketHTTPOnSeparatePort_WSRequest(t *testing.T) {
-	// try and get a free port
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal("can't listen:", err)
+	// The OS may assign the released WS port to the HTTP listener
+	// during Start. Only retry this specific port allocation race.
+	var node *Node
+	var port int
+	for attempt := 0; ; attempt++ {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port = listener.Addr().(*net.TCPAddr).Port
+		node = createNode(t, 0, port)
+		listener.Close()
+		if err = node.Start(); err == nil {
+			break
+		}
+		if attempt >= 4 || !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
 	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	listener.Close()
-
-	node := startHTTP(t, 0, port)
 	defer node.Close()
 
 	wsOnHTTP := strings.Replace(node.HTTPEndpoint(), "http://", "ws://", 1)
@@ -494,7 +504,6 @@ func createNode(t *testing.T, httpPort, wsPort int) *Node {
 		WSPort:   wsPort,
 	}
 	node, err := New(conf)
-	node.pluginManager = plugin.NewEmptyPluginManager()
 	if err != nil {
 		t.Fatalf("could not create a new node: %v", err)
 	}

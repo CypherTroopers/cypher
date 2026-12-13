@@ -26,7 +26,7 @@ import (
 	"golang.org/x/crypto/ed25519"
 
 	"github.com/cypherium/cypher/common/math"
-	"github.com/cypherium/cypher/crypto/secp256k1"
+	"github.com/ethereum/go-ethereum/crypto/secp256k1"
 )
 
 // Ecrecover returns the uncompressed public key that created the given signature.

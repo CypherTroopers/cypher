@@ -32,17 +32,18 @@ import (
 // Config is a basic type specifying certain configuration flags for running
 // the EVM.
 type Config struct {
-	ChainConfig *params.ChainConfig
-	Difficulty  *big.Int
-	Origin      common.Address
-	Coinbase    common.Address
-	BlockNumber *big.Int
-	Time        *big.Int
-	GasLimit    uint64
-	GasPrice    *big.Int
-	Value       *big.Int
-	Debug       bool
-	EVMConfig   vm.Config
+	ChainConfig          *params.ChainConfig
+	Difficulty           *big.Int
+	Origin               common.Address
+	Coinbase             common.Address
+	BlockNumber          *big.Int
+	Time                 *big.Int
+	GasLimit             uint64
+	GasPrice             *big.Int
+	BaseFee, BlobBaseFee *big.Int
+	Value                *big.Int
+	Debug                bool
+	EVMConfig            vm.Config
 
 	State     *state.StateDB
 	GetHashFn func(n uint64) common.Hash

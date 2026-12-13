@@ -23,10 +23,10 @@ import (
 	"io/ioutil"
 	"os"
 
+	"github.com/cypherium/cypher/cmd/evm/internal/t8ntool"
 	"github.com/cypherium/cypher/core/state"
 	"github.com/cypherium/cypher/core/vm"
 	"github.com/cypherium/cypher/log"
-	"github.com/cypherium/cypher/tests"
 
 	cli "gopkg.in/urfave/cli.v1"
 )
@@ -84,7 +84,7 @@ func stateTestCmd(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	var tests map[string]tests.StateTest
+	var tests map[string]t8ntool.StateTest
 	if err = json.Unmarshal(src, &tests); err != nil {
 		return err
 	}
@@ -95,30 +95,32 @@ func stateTestCmd(ctx *cli.Context) error {
 	}
 	results := make([]StatetestResult, 0, len(tests))
 	for key, test := range tests {
-		for _, st := range test.Subtests() {
-			// Run the test and aggregate the result
-			result := &StatetestResult{Name: key, Fork: st.Fork, Pass: true}
-			_, state, err := test.Run(st, cfg, false)
-			// print state root for evmlab tracing
-			if ctx.GlobalBool(MachineFlag.Name) && state != nil {
-				fmt.Fprintf(os.Stderr, "{\"stateRoot\": \"%x\"}\n", state.IntermediateRoot(false))
-			}
-			if err != nil {
-				// Test failed, mark as so and dump any state to aid debugging
-				result.Pass, result.Error = false, err.Error()
-				if ctx.GlobalBool(DumpFlag.Name) && state != nil {
-					dump := state.RawDump(false, false, true)
-					result.State = &dump
+		for fork, posts := range test.Post {
+			for i := range posts {
+				// Run the test and aggregate the result
+				result := &StatetestResult{Name: key, Fork: fork, Pass: true}
+				state, err := test.Run(fork, i, cfg)
+				// print state root for evmlab tracing
+				if ctx.GlobalBool(MachineFlag.Name) && state != nil {
+					fmt.Fprintf(os.Stderr, "{\"stateRoot\": \"%x\"}\n", state.IntermediateRoot(false))
 				}
-			}
+				if err != nil {
+					// Test failed, mark as so and dump any state to aid debugging
+					result.Pass, result.Error = false, err.Error()
+					if ctx.GlobalBool(DumpFlag.Name) && state != nil {
+						dump := state.RawDump(false, false, true)
+						result.State = &dump
+					}
+				}
 
-			results = append(results, *result)
+				results = append(results, *result)
 
-			// Print any structured logs collected
-			if ctx.GlobalBool(DebugFlag.Name) {
-				if debugger != nil {
-					fmt.Fprintln(os.Stderr, "#### TRACE ####")
-					vm.WriteTrace(os.Stderr, debugger.StructLogs())
+				// Print any structured logs collected
+				if ctx.GlobalBool(DebugFlag.Name) {
+					if debugger != nil {
+						fmt.Fprintln(os.Stderr, "#### TRACE ####")
+						vm.WriteTrace(os.Stderr, debugger.StructLogs())
+					}
 				}
 			}
 		}

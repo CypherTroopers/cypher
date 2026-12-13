@@ -29,6 +29,9 @@ import (
 	"github.com/cypherium/cypher/common/hexutil"
 	"github.com/cypherium/cypher/common/math"
 	"github.com/cypherium/cypher/core/types"
+
+	ethcommon "github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 )
 
 var errTraceLimitReached = errors.New("the number of logs reached the specified limit")
@@ -360,4 +363,36 @@ Error: %v
 `,
 		output, gasUsed, err)
 	return nil
+}
+
+// executionTracer preserves the existing debug API for the Berlin+ engine.
+func (evm *EVM) executionTracer(t Tracer) *tracing.Hooks {
+	var start time.Time
+	frame := func(scope tracing.OpContext, gas uint64) (*Memory, *Stack, *Contract) {
+		c := NewContract(AccountRef(scope.Caller()), AccountRef(scope.Address()), scope.CallValue().ToBig(), gas)
+		c.Code = scope.ContractCode()
+		c.Input = scope.CallInput()
+		return &Memory{store: scope.MemoryData()}, &Stack{data: scope.StackData()}, c
+	}
+	return &tracing.Hooks{
+		OnEnter: func(depth int, op byte, from, to ethcommon.Address, input []byte, gas uint64, value *big.Int) {
+			if depth == 0 {
+				start = time.Now()
+				t.CaptureStart(common.Address(from), common.Address(to), OpCode(op) == CREATE || OpCode(op) == CREATE2, input, gas, value)
+			}
+		},
+		OnExit: func(depth int, output []byte, used uint64, err error, reverted bool) {
+			if depth == 0 {
+				t.CaptureEnd(output, used, time.Since(start), ExecutionError(err))
+			}
+		},
+		OnOpcode: func(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, data []byte, depth int, err error) {
+			mem, stack, c := frame(scope, gas)
+			t.CaptureState(evm, pc, OpCode(op), gas, cost, mem, stack, &ReturnStack{}, data, c, depth, ExecutionError(err))
+		},
+		OnFault: func(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, depth int, err error) {
+			mem, stack, c := frame(scope, gas)
+			t.CaptureFault(evm, pc, OpCode(op), gas, cost, mem, stack, &ReturnStack{}, c, depth, ExecutionError(err))
+		},
+	}
 }

@@ -32,10 +32,14 @@ import (
 
 	"github.com/cypherium/cypher/accounts/keystore"
 	"github.com/cypherium/cypher/core/types"
+	"github.com/cypherium/cypher/crypto/bls"
 )
 
 // Tests that the account management snippets work correctly.
 func TestAccountManagement(t *testing.T) {
+	if err := bls.Init(bls.CurveFp254BNb); err != nil {
+		t.Fatal(err)
+	}
 	// Create a temporary folder to work with
 	workdir, err := ioutil.TempDir("", "")
 	if err != nil {

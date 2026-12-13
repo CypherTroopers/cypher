@@ -46,10 +46,18 @@ func (eth *Ethereum) startEthEntryUpdate(ln *enode.LocalNode) {
 
 	go func() {
 		defer sub.Unsubscribe()
+		lastRange := eth.blockchain.CurrentBlock().NumberU64()
 		for {
 			select {
-			case <-newHead:
+			case ev := <-newHead:
 				ln.Set(eth.currentEthEntry())
+				if eth.EthVersion() >= eth69 && ev.Block != nil {
+					number := ev.Block.NumberU64()
+					if number > lastRange && number-lastRange >= 32 {
+						eth.protocolManager.peers.announceRange(blockRange{LatestBlock: number, LatestBlockHash: ev.Block.Hash()})
+						lastRange = number
+					}
+				}
 			case <-sub.Err():
 				// Would be nice to sync with eth.Stop, but there is no
 				// good way to do that.

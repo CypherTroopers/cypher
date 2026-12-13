@@ -8,13 +8,32 @@ Please open 8000,6000,9090,7100 ports for UDP and TCP rule for VPS.
 
 Go version
 --
-To build the source,you need to install Go 1.26.2.
- ```
-wget https://dl.google.com/go/go1.26.2.linux-amd64.tar.gz
-tar -C /usr/local -zxvf go1.26.2.linux-amd64.tar.gz
- ```
+The module requires [Go 1.27.5](https://go.dev/dl/) or newer. With
+`GOTOOLCHAIN=auto`, run `go version` in the repository to select the required
+toolchain before building. By default, the node advertises eth/66–69 and
+negotiates the highest version shared with each peer on connection. Restart all
+nodes with the updated binary. Keep `--networkid 16166` for this network.
+Old eth/63–64 peers cannot connect to the default configuration.
 
-This repository uses Go modules and declares Go 1.26.2 as its toolchain.
+For compatibility, `--eth.stage 1` enables eth/63–66 and `--eth.stage 2` enables
+eth/64–68. The CLI overrides `[Eth].ProtocolStage` in TOML. Remove an existing
+override or set it to `3` to use the new default.
+
+On chain 16166, EIP-2565 and fixed-price transfers start at transaction block
+400000. The EVM then upgrades every 100 transaction blocks through Berlin
+(400100), London (400200), Shanghai (400300), Cancun (400400), Prague (400500)
+and Osaka (400600). Blob transactions and Amsterdam remain disabled.
+Update all nodes before block 400000. A database using the previous schedule
+with Berlin at 420000 can adopt this schedule through head 400099. From 400100
+onward, the client rejects that schedule change to protect imported history.
+
+The repository uses a legacy vendor layout. To run checks from the repository root, use
+
+```sh
+go test -mod=readonly -buildvcs=false ./...
+go vet -mod=readonly -buildvcs=false ./...
+```
+
 If `GO111MODULE=off` was previously saved globally, remove that override once:
 
 ```

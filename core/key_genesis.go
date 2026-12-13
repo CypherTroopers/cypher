@@ -51,18 +51,18 @@ type GenesisKey struct {
 	Time       uint64              `json:"timestamp"`
 	ExtraData  string              `json:"extraData"`
 	Number     uint64              `json:"number"`
-	Difficulty *big.Int            `json:"difficulty" 			gencodec:"required"`
+	Difficulty *big.Int            `json:"difficulty" gencodec:"required"`
 	MixHash    common.Hash         `json:"mixHash"`
-	Alloc      KeyGenesisAlloc     `json:"alloc"      			gencodec:"required"`
+	Alloc      KeyGenesisAlloc     `json:"alloc" gencodec:"required"`
 
 	Signature     []byte `json:"signatrue"`
 	Exceptions    []byte `json:"exceptions"`
 	LeaderPubKey  string `json:"leaderPubKey"`
 	LeaderAddress string
-	InPubKey      string `json:"inPubKey"            	gencodec:"required"`
-	OutPubKey     string `json:"outPubKey"            	gencodec:"required"`
-	InAddress     string `json:"inAddress"            	gencodec:"required"`
-	OutAddress    string `json:"outAddress"            	gencodec:"required"`
+	InPubKey      string `json:"inPubKey" gencodec:"required"`
+	OutPubKey     string `json:"outPubKey" gencodec:"required"`
+	InAddress     string `json:"inAddress" gencodec:"required"`
+	OutAddress    string `json:"outAddress" gencodec:"required"`
 }
 
 // KeyGenesisAlloc specifies the initial state that is part of the genesis block.

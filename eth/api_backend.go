@@ -239,11 +239,28 @@ func (b *EthAPIBackend) BlockByNumberOrHash(ctx context.Context, blockNrOrHash r
 	return nil, errors.New("invalid arguments; neither block nor hash specified")
 }
 
+// pendingExecutionHeader projects the next execution height for gas estimates
+// and pending calls. Cypherium's miner exposes the canonical head as pending.
+func pendingExecutionHeader(parent *types.Block, cfg *params.ChainConfig) *types.Header {
+	header := parent.Header()
+	next := new(big.Int).Add(header.Number, common.Big1)
+	if cfg.IsEIP2565(next) {
+		header.Number = next
+		header.ParentHash = parent.Hash()
+		header.SetExecutionFees(cfg, parent.Header())
+	}
+	return header
+}
+
 func (b *EthAPIBackend) StateAndHeaderByNumber(ctx context.Context, number rpc.BlockNumber) (*state.StateDB, *types.Header, error) {
-	// Pending state is only known by the miner
 	if number == rpc.PendingBlockNumber {
-		block, state := b.eth.miner.Pending()
-		return state, block.Header(), nil
+		parent := b.eth.blockchain.CurrentBlock()
+		stateDb, err := b.eth.blockchain.StateAt(parent.Root())
+		h := pendingExecutionHeader(parent, b.ChainConfig())
+		if err == nil {
+			core.PrepareExecutionState(b.ChainConfig(), h, stateDb)
+		}
+		return stateDb, h, err
 	}
 	// Otherwise resolve the block number and return its state
 	header, err := b.HeaderByNumber(ctx, number)
@@ -302,6 +319,7 @@ func (b *EthAPIBackend) GetEVM(ctx context.Context, msg core.Message, state *sta
 	vmError := func() error { return nil }
 
 	context := core.NewEVMContext(msg, header, b.eth.BlockChain(), nil)
+	context.BlobBaseFee = header.BlobFee(b.ChainConfig())
 	return vm.NewEVM(context, state, b.eth.blockchain.Config(), *b.eth.blockchain.GetVMConfig()), vmError, nil
 }
 
@@ -391,7 +409,15 @@ func (b *EthAPIBackend) ProtocolVersion() int {
 }
 
 func (b *EthAPIBackend) SuggestPrice(ctx context.Context) (*big.Int, error) {
-	return b.gpo.SuggestPrice(ctx)
+	price, err := b.gpo.SuggestPrice(ctx)
+	if err != nil {
+		return nil, err
+	}
+	child := pendingExecutionHeader(b.CurrentBlock(), b.ChainConfig())
+	if child.BaseFee != nil && price.Cmp(child.BaseFee) < 0 {
+		return child.BaseFee, nil
+	}
+	return price, nil
 }
 
 func (b *EthAPIBackend) ChainDb() ethdb.Database {

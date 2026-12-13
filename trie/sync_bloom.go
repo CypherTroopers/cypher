@@ -58,6 +58,8 @@ func (f syncBloomHasher) Sum64() uint64                     { return binary.BigE
 // provided disk database on creation in a background thread and will only start
 // returning live results once that's finished.
 type SyncBloom struct {
+	// Full sync can take over while another peer is still querying the filter.
+	mu     sync.RWMutex
 	bloom  *bloomfilter.Filter
 	inited uint32
 	closer sync.Once
@@ -161,6 +163,8 @@ func (b *SyncBloom) Close() error {
 		atomic.StoreUint32(&b.closed, 1)
 		b.pend.Wait()
 
+		b.mu.Lock()
+		defer b.mu.Unlock()
 		// Wipe the bloom, but mark it "uninited" just in case someone attempts an access
 		log.Info("Deallocated fast sync bloom", "items", b.bloom.N(), "errorrate", b.errorRate())
 
@@ -172,6 +176,12 @@ func (b *SyncBloom) Close() error {
 
 // Add inserts a new trie node hash into the bloom filter.
 func (b *SyncBloom) Add(hash []byte) {
+	if b == nil {
+		// Resuming from a stored pivot can start without a bloom.
+		return
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	if atomic.LoadUint32(&b.closed) == 1 {
 		return
 	}
@@ -185,6 +195,8 @@ func (b *SyncBloom) Add(hash []byte) {
 //
 // While the bloom is being initialized, any query will return true.
 func (b *SyncBloom) Contains(hash []byte) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	bloomTestMeter.Mark(1)
 	if atomic.LoadUint32(&b.inited) == 0 {
 		// We didn't load all the trie nodes from the previous run of Geth yet. As

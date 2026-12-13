@@ -22,10 +22,12 @@ import (
 	"math/big"
 
 	"github.com/cypherium/cypher/common"
+	"github.com/cypherium/cypher/consensus"
 	"github.com/cypherium/cypher/core"
 	"github.com/cypherium/cypher/core/forkid"
 	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/event"
+	"github.com/cypherium/cypher/p2p"
 	"github.com/cypherium/cypher/rlp"
 )
 
@@ -34,16 +36,35 @@ const (
 	eth63 = 63
 	eth64 = 64
 	eth65 = 65
+	eth66 = 66
+	eth67 = 67
+	eth68 = 68
+	eth69 = 69
 )
 
 // protocolName is the official short name of the protocol used during capability negotiation.
 const protocolName = "eth"
 
-// ProtocolVersions are the supported versions of the eth protocol (first is primary).
-var ProtocolVersions = []uint{eth64, eth63}
+// ProtocolVersions lists all implemented versions. Each node advertises only
+// the versions in its rollout stage, independent of consensus fork heights.
+var ProtocolVersions = consensus.EthProtocol.Versions
+
+// ProtocolVersionsForStage returns an independent, highest-first capability list.
+func ProtocolVersionsForStage(stage uint64) ([]uint, error) {
+	switch stage {
+	case 1:
+		return []uint{eth66, eth65, eth64, eth63}, nil
+	case 2:
+		return []uint{eth68, eth67, eth66, eth65, eth64}, nil
+	case 3:
+		return []uint{eth69, eth68, eth67, eth66}, nil
+	default:
+		return nil, fmt.Errorf("invalid eth.stage %d (want 1, 2 or 3)", stage)
+	}
+}
 
 // protocolLengths are the number of implemented message corresponding to different protocol versions.
-var protocolLengths = map[uint]uint64{eth64: 17, eth63: 17}
+var protocolLengths = consensus.EthProtocol.Lengths
 
 const protocolMaxMsgSize = 10 * 1024 * 1024 // Maximum cap on the size of a protocol message
 
@@ -71,7 +92,9 @@ const (
 	GetPooledTransactionsMsg      = 0x09
 	PooledTransactionsMsg         = 0x0a
 
-	CandidateMsg = 0x0b
+	CandidateMsg        = 0x0b
+	PoWHeadMsg          = 0x0c // Cypherium eth/69 extension, separate from Status
+	BlockRangeUpdateMsg = 0x11
 )
 
 type errCode int
@@ -137,7 +160,7 @@ type statusData63 struct {
 	GenesisBlock    common.Hash
 }
 
-// statusData is the network packet for the status message for eth/64 and later.
+// statusData is the network packet for the status message for eth/64 through eth/68.
 type statusData struct {
 	ProtocolVersion uint32
 	NetworkID       uint64
@@ -145,6 +168,130 @@ type statusData struct {
 	Head            common.Hash
 	Genesis         common.Hash
 	ForkID          forkid.ID
+}
+
+// EIP-7642 removes TD from Status. Cypherium still selects peers by work,
+// so a matching PoWHead follows Status under the same handshake timeout.
+type statusData69 struct {
+	ProtocolVersion uint32
+	NetworkID       uint64
+	Genesis         common.Hash
+	ForkID          forkid.ID
+	EarliestBlock   uint64
+	LatestBlock     uint64
+	LatestBlockHash common.Hash
+}
+
+type blockRange struct {
+	EarliestBlock   uint64      `json:"earliestBlock"`
+	LatestBlock     uint64      `json:"latestBlock"`
+	LatestBlockHash common.Hash `json:"latestBlockHash"`
+}
+
+func (r blockRange) validate() error {
+	if r.EarliestBlock > r.LatestBlock || r.LatestBlockHash == (common.Hash{}) {
+		return errResp(ErrDecode, "invalid block range %d..%d or missing head", r.EarliestBlock, r.LatestBlock)
+	}
+	return nil
+}
+
+type powHead struct {
+	Hash common.Hash
+	TD   *big.Int
+}
+
+// receipt69 is transport-only. The database, receipt trie and older peers
+// continue to use their existing receipt encodings.
+type receipt69 struct {
+	Type              byte
+	PostStateOrStatus []byte
+	CumulativeGasUsed uint64
+	Logs              []*types.Log
+}
+
+// Bound the expanded memory cost of reconstructing a Bloom for each receipt.
+const maxReceipts69 = 128 * 1024
+
+func encodeReceipts(version int, receipts types.Receipts) ([]byte, error) {
+	if version < eth69 {
+		return rlp.EncodeToBytes(receipts)
+	}
+	wire := make([]receipt69, len(receipts))
+	for i, r := range receipts {
+		status := r.PostState
+		if len(status) == 0 && r.Status == types.ReceiptStatusSuccessful {
+			status = []byte{1}
+		}
+		wire[i] = receipt69{r.Type, status, r.CumulativeGasUsed, r.Logs}
+	}
+	return rlp.EncodeToBytes(wire)
+}
+
+func decodeReceipts(version int, msg p2p.Msg) ([][]*types.Receipt, error) {
+	var batches [][]*types.Receipt
+	if version < eth69 {
+		err := msg.Decode(&batches)
+		return batches, err
+	}
+	stream := rlp.NewStream(msg.Payload, uint64(msg.Size))
+	if _, err := stream.List(); err != nil {
+		return nil, err
+	}
+	total := 0
+	for {
+		if _, err := stream.List(); err == rlp.EOL {
+			return batches, stream.ListEnd()
+		} else if err != nil {
+			return nil, err
+		}
+		var batch []*types.Receipt
+		for {
+			var wire receipt69
+			if err := stream.Decode(&wire); err == rlp.EOL {
+				break
+			} else if err != nil {
+				return nil, err
+			}
+			total++
+			if total > maxReceipts69 || !supportedTxType(wire.Type) {
+				return nil, fmt.Errorf("invalid eth/69 receipt count or type")
+			}
+			r := &types.Receipt{Type: wire.Type, CumulativeGasUsed: wire.CumulativeGasUsed, Logs: wire.Logs}
+			switch status := wire.PostStateOrStatus; {
+			case len(status) == 0:
+				r.Status = types.ReceiptStatusFailed
+			case len(status) == 1 && status[0] == 1:
+				r.Status = types.ReceiptStatusSuccessful
+			case len(status) == common.HashLength:
+				r.PostState = status
+			default:
+				return nil, fmt.Errorf("invalid eth/69 receipt status")
+			}
+			r.Bloom = types.CreateBloom(types.Receipts{r})
+			batch = append(batch, r)
+		}
+		if err := stream.ListEnd(); err != nil {
+			return nil, err
+		}
+		batches = append(batches, batch)
+	}
+}
+
+// EIP-5793 encodes types as a byte string and sizes as a list of integers.
+type txAnnouncements68 struct {
+	Types  []byte
+	Sizes  []uint32
+	Hashes []common.Hash
+}
+
+type txMetadata struct {
+	kind byte
+	size uint32
+}
+
+func supportedTxType(kind byte) bool {
+	// Cypherium does not accept blob transactions.
+	return kind <= 2 || kind == 4
 }
 
 // newBlockHashesData is the network packet for the block announcements.

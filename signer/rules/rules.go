@@ -22,12 +22,13 @@ import (
 	"os"
 	"strings"
 
-	"github.com/dop251/goja"
 	"github.com/cypherium/cypher/internal/ethapi"
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/signer/core"
 	"github.com/cypherium/cypher/signer/rules/deps"
 	"github.com/cypherium/cypher/signer/storage"
+	"github.com/dop251/goja"
+	"github.com/dop251/goja/parser"
 )
 
 var (
@@ -99,12 +100,19 @@ func (r *rulesetUI) execute(jsfunc string, jsarg interface{}) (goja.Value, error
 	vm.Set("storage", storageObj)
 
 	// Load bootstrap libraries
-	script, err := goja.Compile("bignumber.js", string(BigNumber_JS), true)
+	// The embedded library has no external source map on disk.
+	program, err := goja.Parse("bignumber.js", string(BigNumber_JS), parser.WithDisableSourceMaps)
+	if err != nil {
+		return goja.Undefined(), err
+	}
+	script, err := goja.CompileAST(program, true)
 	if err != nil {
 		log.Warn("Failed loading libraries", "err", err)
 		return goja.Undefined(), err
 	}
-	vm.RunProgram(script)
+	if _, err = vm.RunProgram(script); err != nil {
+		return goja.Undefined(), err
+	}
 
 	// Run the actual rule implementation
 	_, err = vm.RunString(r.jsRules)

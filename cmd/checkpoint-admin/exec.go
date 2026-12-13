@@ -105,7 +105,9 @@ func deploy(ctx *cli.Context) error {
 	fmt.Printf("\nSignatures needed to publish: %d\n", needed)
 
 	// setup clef signer, create an abigen transactor and an RPC client
-	transactor, client := newClefSigner(ctx), newClient(ctx)
+	client := newClient(ctx)
+	defer client.Close()
+	transactor := newClefSigner(ctx, client)
 
 	// Deploy the checkpoint oracle
 	fmt.Println("Sending deploy request to Clef...")
@@ -302,7 +304,7 @@ func publish(ctx *cli.Context) error {
 
 	// Publish the checkpoint into the oracle
 	fmt.Println("Sending publish request to Clef...")
-	tx, err := oracle.RegisterCheckpoint(newClefSigner(ctx), checkpoint.SectionIndex, checkpoint.Hash().Bytes(), recent.Number, recent.Hash(), sigs)
+	tx, err := oracle.RegisterCheckpoint(newClefSigner(ctx, ethclient.NewClient(client)), checkpoint.SectionIndex, checkpoint.Hash().Bytes(), recent.Number, recent.Hash(), sigs)
 	if err != nil {
 		utils.Fatalf("Register contract failed %v", err)
 	}

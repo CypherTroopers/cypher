@@ -244,7 +244,9 @@ type TxPool struct {
 	signer      types.Signer
 	mu          sync.RWMutex
 
-	istanbul bool // Fork indicator whether we are in the istanbul stage.
+	nextBlock   *big.Int
+	nextBaseFee *big.Int
+	istanbul    bool // Fork indicator whether we are in the istanbul stage.
 
 	currentState  *state.StateDB // Current state in the blockchain head
 	pendingNonces *txNoncer      // Pending state tracking virtual nonces
@@ -536,6 +538,14 @@ func (pool *TxPool) local() map[common.Address]types.Transactions {
 	return txs
 }
 
+func (pool *TxPool) invalidTransferPrice(tx *types.Transaction) bool {
+	// When rechecking the pool, avoid loading state or copying the calldata
+	// of unrelated transactions.
+	return pool.chainconfig.IsFixedTransfer(pool.nextBlock) && tx.IsPlainTransferCandidate() &&
+		tx.EffectiveGasPrice(pool.nextBaseFee).Cmp(big.NewInt(params.TransferGasPrice)) != 0 &&
+		IsFixedTransferRecipient(pool.chainconfig, pool.nextBlock, pool.currentState, tx.To())
+}
+
 // validateTx checks whether a transaction is valid according to the consensus
 // rules and adheres to some heuristic limits of the local node (price and size).
 func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
@@ -544,7 +554,13 @@ func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 		sizeLimit = DefaultTxPoolConfig.TransactionSizeLimit
 	}
 	// Reject transactions over 64KB (or manually set limit) to prevent DOS attacks
-	if float64(tx.Size()) > float64(sizeLimit*1024) {
+	size := tx.Size()
+	if t := tx.Typed(); t != nil && t.BlobTxSidecar() != nil {
+		// The separate blob count limit bounds the sidecar. Retain the
+		// existing transaction limit for the signed payload.
+		size = common.StorageSize(t.WithoutBlobTxSidecar().Size())
+	}
+	if float64(size) > float64(sizeLimit*1024) {
 		return ErrOversizedData
 	}
 
@@ -562,6 +578,9 @@ func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 	if err != nil {
 		return ErrInvalidSender
 	}
+	if pool.invalidTransferPrice(tx) {
+		return ErrTransferPrice
+	}
 	// Drop non-local transactions under our own minimal accepted gas price
 	if !local && tx.GasPriceIntCmp(pool.gasPrice) < 0 {
 		return ErrUnderpriced
@@ -574,6 +593,12 @@ func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 	// cost == V + GP * GL
 	if pool.currentState.GetBalance(from).Cmp(tx.Cost()) < 0 {
 		return ErrInsufficientFunds
+	}
+	if err := validateEnvelope(pool.chainconfig, pool.nextBlock, tx); err != nil {
+		return err
+	}
+	if pool.chainconfig.IsBerlin(pool.nextBlock) {
+		return validateExecutionGas(pool.chainconfig, pool.nextBlock, tx, pool.currentState.GetCode(from))
 	}
 	// Ensure the transaction has more gas than the basic tx fee.
 	intrGas, err := IntrinsicGas(tx.Data(), tx.To() == nil)
@@ -1239,7 +1264,7 @@ func (pool *TxPool) Reset(oldHead, newHead *types.Header) {
 	}
 	pool.currentState = statedb
 	pool.pendingNonces = newTxNoncer(statedb)
-	pool.currentMaxGas = newHead.GasLimit
+	pool.setNextBlock(newHead)
 
 	// Inject any transactions discarded due to reorgs
 	log.Debug("Reinjecting stale transactions", "count", len(reinject))
@@ -1249,6 +1274,31 @@ func (pool *TxPool) Reset(oldHead, newHead *types.Header) {
 	// Update all fork indicator by next pending block number.
 	next := new(big.Int).Add(newHead.Number, big.NewInt(1))
 	pool.istanbul = pool.chainconfig.IsIstanbul(next)
+}
+
+func (pool *TxPool) setNextBlock(parent *types.Header) {
+	pool.currentMaxGas = parent.GasLimit
+	child := &types.Header{Number: new(big.Int).Add(parent.Number, common.Big1)}
+	child.SetExecutionFees(pool.chainconfig, parent)
+	pool.nextBlock, pool.nextBaseFee = child.Number, child.BaseFee
+
+	// A fork, changed base fee or EIP-7702 delegation can invalidate a
+	// pending price. Free the nonce so a correctly priced transaction can
+	// replace it without the usual price bump. Range holds the lookup lock.
+	if pool.chainconfig.IsFixedTransfer(child.Number) {
+		var stale []common.Hash
+		pool.all.Range(func(hash common.Hash, tx *types.Transaction, _ bool) bool {
+			if pool.invalidTransferPrice(tx) {
+				if from, err := types.Sender(pool.signer, tx); err == nil && tx.Nonce() >= pool.currentState.GetNonce(from) {
+					stale = append(stale, hash)
+				}
+			}
+			return true
+		}, true, true)
+		for _, hash := range stale {
+			pool.removeTx(hash, true)
+		}
+	}
 }
 
 func (pool *TxPool) ResetHead(newHead *types.Header) {
@@ -1262,7 +1312,7 @@ func (pool *TxPool) ResetHead(newHead *types.Header) {
 	}
 	pool.currentState = statedb
 	pool.pendingNonces = newTxNoncer(statedb)
-	pool.currentMaxGas = newHead.GasLimit
+	pool.setNextBlock(newHead)
 
 	accounts := make([]common.Address, 0, len(pool.queue))
 	for addr := range pool.queue {

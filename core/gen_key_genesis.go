@@ -24,17 +24,17 @@ func (g GenesisKey) MarshalJSON() ([]byte, error) {
 		Time          math.HexOrDecimal64                            `json:"timestamp"`
 		ExtraData     string                                         `json:"extraData"`
 		Number        math.HexOrDecimal64                            `json:"number"`
-		Difficulty    *math.HexOrDecimal256                          `json:"difficulty" 			gencodec:"required"`
+		Difficulty    *math.HexOrDecimal256                          `json:"difficulty" gencodec:"required"`
 		MixHash       common.Hash                                    `json:"mixHash"`
-		Alloc         map[common.UnprefixedAddress]GenesisKeyAccount `json:"alloc"      			gencodec:"required"`
+		Alloc         map[common.UnprefixedAddress]GenesisKeyAccount `json:"alloc" gencodec:"required"`
 		Signature     hexutil.Bytes                                  `json:"signatrue"`
 		Exceptions    hexutil.Bytes                                  `json:"exceptions"`
 		LeaderPubKey  string                                         `json:"leaderPubKey"`
 		LeaderAddress string
-		InPubKey      string `json:"inPubKey"            	gencodec:"required"`
-		OutPubKey     string `json:"outPubKey"            	gencodec:"required"`
-		InAddress     string `json:"inAddress"            	gencodec:"required"`
-		OutAddress    string `json:"outAddress"            	gencodec:"required"`
+		InPubKey      string `json:"inPubKey" gencodec:"required"`
+		OutPubKey     string `json:"outPubKey" gencodec:"required"`
+		InAddress     string `json:"inAddress" gencodec:"required"`
+		OutAddress    string `json:"outAddress" gencodec:"required"`
 	}
 	var enc GenesisKey
 	enc.Config = g.Config
@@ -73,17 +73,17 @@ func (g *GenesisKey) UnmarshalJSON(input []byte) error {
 		Time          *math.HexOrDecimal64                           `json:"timestamp"`
 		ExtraData     *string                                        `json:"extraData"`
 		Number        *math.HexOrDecimal64                           `json:"number"`
-		Difficulty    *math.HexOrDecimal256                          `json:"difficulty" 			gencodec:"required"`
+		Difficulty    *math.HexOrDecimal256                          `json:"difficulty" gencodec:"required"`
 		MixHash       *common.Hash                                   `json:"mixHash"`
-		Alloc         map[common.UnprefixedAddress]GenesisKeyAccount `json:"alloc"      			gencodec:"required"`
+		Alloc         map[common.UnprefixedAddress]GenesisKeyAccount `json:"alloc" gencodec:"required"`
 		Signature     *hexutil.Bytes                                 `json:"signatrue"`
 		Exceptions    *hexutil.Bytes                                 `json:"exceptions"`
 		LeaderPubKey  *string                                        `json:"leaderPubKey"`
 		LeaderAddress *string
-		InPubKey      *string `json:"inPubKey"            	gencodec:"required"`
-		OutPubKey     *string `json:"outPubKey"            	gencodec:"required"`
-		InAddress     *string `json:"inAddress"            	gencodec:"required"`
-		OutAddress    *string `json:"outAddress"            	gencodec:"required"`
+		InPubKey      *string `json:"inPubKey" gencodec:"required"`
+		OutPubKey     *string `json:"outPubKey" gencodec:"required"`
+		InAddress     *string `json:"inAddress" gencodec:"required"`
+		OutAddress    *string `json:"outAddress" gencodec:"required"`
 	}
 	var dec GenesisKey
 	if err := json.Unmarshal(input, &dec); err != nil {

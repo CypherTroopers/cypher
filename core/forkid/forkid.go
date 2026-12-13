@@ -74,8 +74,15 @@ func NewID(chain Blockchain) ID {
 	)
 }
 
+// IDAt returns the wire fork ID for an explicit transaction height.
+func IDAt(config *params.ChainConfig, genesis common.Hash, head uint64) ID {
+	return newIDForChain(config, genesis, head)
+}
+
 func newIDForChain(config *params.ChainConfig, genesis common.Hash, head uint64) ID {
-	if usesLegacyCypheriumForkID(config, genesis) {
+	// Nodes with the new schedule must advertise their next fork even while
+	// syncing, so peers past the transition can distinguish them from old nodes.
+	if usesLegacyCypheriumForkID(config, genesis) && config.EIP2565Block == nil {
 		return ID{Hash: checksumToBytes(crc32.ChecksumIEEE(genesis[:]))}
 	}
 	return newID(config, genesis, head)
@@ -121,7 +128,7 @@ func newFilterForChain(config *params.ChainConfig, genesis common.Hash, headfn f
 	}
 	legacy := ID{Hash: checksumToBytes(crc32.ChecksumIEEE(genesis[:]))}
 	return func(id ID) error {
-		if id == legacy {
+		if id == legacy && (config.EIP2565Block == nil || headfn() < config.EIP2565Block.Uint64()) {
 			return nil
 		}
 		return filter(id)
@@ -178,7 +185,7 @@ func newFilter(config *params.ChainConfig, genesis common.Hash, headfn func() ui
 		for i, fork := range forks {
 			// If our head is beyond this fork, continue to the next (we have a dummy
 			// fork of maxuint64 as the last item to always fail this check eventually).
-			if head > fork {
+			if head >= fork && fork != math.MaxUint64 {
 				continue
 			}
 			// Found the first unpassed fork block, check if our current state matches

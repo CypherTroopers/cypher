@@ -17,14 +17,21 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"strconv"
+	"time"
 
+	"github.com/cypherium/cypher/accounts/abi/bind"
 	"github.com/cypherium/cypher/cmd/utils"
 	"github.com/cypherium/cypher/common"
+	"github.com/cypherium/cypher/common/hexutil"
 	"github.com/cypherium/cypher/contracts/checkpointoracle"
+	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/ethclient"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/rpc"
+	signer "github.com/cypherium/cypher/signer/core"
 	"gopkg.in/urfave/cli.v1"
 )
 
@@ -107,13 +114,58 @@ func newContract(client *rpc.Client) (common.Address, *checkpointoracle.Checkpoi
 	return addr, contract
 }
 
-/*??
-// newClefSigner sets up a clef backend and returns a clef transaction signer.
-func newClefSigner(ctx *cli.Context) *bind.TransactOpts {
-	clef, err := external.NewExternalSigner(ctx.String(clefURLFlag.Name))
-	if err != nil {
-		utils.Fatalf("Failed to create clef signer %v", err)
+// newClefSigner requests a signature from Clef and checks the signed bytes
+// against the requested transaction and the connected chain before broadcast.
+func newClefSigner(ctx *cli.Context, node *ethclient.Client) *bind.TransactOpts {
+	address := ctx.String(signerFlag.Name)
+	if !common.IsHexAddress(address) {
+		utils.Fatalf("Invalid signer address %q", address)
 	}
-	return bind.NewClefTransactor(clef, accounts.Account{Address: common.HexToAddress(ctx.String(signerFlag.Name))})
+	from := common.HexToAddress(address)
+	endpoint := ctx.String(clefURLFlag.Name)
+	return &bind.TransactOpts{From: from, Signer: func(_ types.Signer, account common.Address, tx *types.Transaction) (*types.Transaction, error) {
+		if account != from {
+			return nil, fmt.Errorf("unauthorized signing account %s", account)
+		}
+		query, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		id, err := node.ChainID(query)
+		if err != nil {
+			return nil, err
+		}
+		client, err := rpc.Dial(endpoint)
+		if err != nil {
+			return nil, err
+		}
+		defer client.Close()
+		data := hexutil.Bytes(tx.Data())
+		args := &signer.SendTxArgs{
+			From:     common.NewMixedcaseAddress(from),
+			Gas:      hexutil.Uint64(tx.Gas()),
+			Nonce:    hexutil.Uint64(tx.Nonce()),
+			GasPrice: hexutil.Big(*tx.GasPrice()),
+			Value:    hexutil.Big(*tx.Value()),
+			Data:     &data,
+		}
+		if to := tx.To(); to != nil {
+			a := common.NewMixedcaseAddress(*to)
+			args.To = &a
+		}
+		var response struct {
+			Raw hexutil.Bytes `json:"raw"`
+		}
+		if err := client.Call(&response, "account_signTransaction", args); err != nil {
+			return nil, err
+		}
+		var signed types.Transaction
+		if err := signed.UnmarshalBinary(response.Raw); err != nil {
+			return nil, err
+		}
+		signing := types.NewEIP155Signer(id)
+		got, err := types.Sender(signing, &signed)
+		if err != nil || got != from || signing.Hash(&signed) != signing.Hash(tx) {
+			return nil, fmt.Errorf("Clef signature, chain ID or transaction mismatch")
+		}
+		return &signed, nil
+	}}
 }
-*/

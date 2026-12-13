@@ -25,12 +25,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cypherium/cypher/accounts"
 	"github.com/cypherium/cypher/accounts/keystore"
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/hexutil"
 	"github.com/cypherium/cypher/common/math"
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/signer/core"
+	"github.com/cypherium/cypher/signer/storage"
 )
 
 var typesStandard = core.Types{
@@ -179,12 +181,36 @@ var typedData = core.TypedData{
 	Message:     messageStandard,
 }
 
+type signTestUI struct {
+	core.UIClientAPI
+	approveCh, inputCh chan string
+}
+
+func (ui *signTestUI) ApproveListing(req *core.ListRequest) (core.ListResponse, error) {
+	return core.ListResponse{Accounts: req.Accounts}, nil
+}
+
+func (ui *signTestUI) ApproveSignData(*core.SignDataRequest) (core.SignDataResponse, error) {
+	return core.SignDataResponse{Approved: <-ui.approveCh == "Y"}, nil
+}
+
+func (ui *signTestUI) OnInputRequired(core.UserInputRequest) (core.UserInputResponse, error) {
+	return core.UserInputResponse{Text: <-ui.inputCh}, nil
+}
+
+func (ui *signTestUI) ShowError(string) {}
+
 func TestSignData(t *testing.T) {
-	api, control := setup(t)
-	//Create two accounts
-	createAccount(control, api, t)
-	createAccount(control, api, t)
-	control.approveCh <- "1"
+	ks := keystore.NewKeyStore(t.TempDir(), keystore.LightScryptN, keystore.LightScryptP)
+	for i := 0; i < 2; i++ {
+		if _, err := ks.NewAccount("a_long_password"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	am := accounts.NewManager(&accounts.Config{}, ks)
+	defer am.Close()
+	control := &signTestUI{approveCh: make(chan string, 1), inputCh: make(chan string, 1)}
+	api := core.NewSignerAPI(am, 1337, true, control, nil, true, &storage.NoStorage{})
 	list, err := api.List(context.Background())
 	if err != nil {
 		t.Fatal(err)

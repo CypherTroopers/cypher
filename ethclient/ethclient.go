@@ -28,7 +28,7 @@ import (
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/hexutil"
 	"github.com/cypherium/cypher/core/types"
-	"github.com/cypherium/cypher/rlp"
+
 	"github.com/cypherium/cypher/rpc"
 )
 
@@ -518,7 +518,10 @@ func (ec *Client) EstimateGas(ctx context.Context, msg cypher.CallMsg) (uint64, 
 // If the transaction was a contract creation use the TransactionReceipt method to get the
 // contract address after the transaction has been mined.
 func (ec *Client) SendTransaction(ctx context.Context, tx *types.Transaction) error {
-	data, err := rlp.EncodeToBytes(tx)
+	data, err := tx.MarshalBinary()
+	if t := tx.Typed(); t != nil && t.BlobTxSidecar() != nil {
+		data, err = t.MarshalBinary()
+	}
 	if err != nil {
 		return err
 	}

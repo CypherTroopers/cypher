@@ -17,7 +17,6 @@
 package keystore
 
 import (
-	"io/ioutil"
 	"testing"
 
 	"github.com/cypherium/cypher/common"
@@ -30,10 +29,7 @@ const (
 
 // Tests that a json key file can be decrypted and encrypted in multiple rounds.
 func TestKeyEncryptDecrypt(t *testing.T) {
-	keyjson, err := ioutil.ReadFile("testdata/very-light-scrypt.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	keyjson := []byte(loadKeyVectors(t).Light)
 	password := ""
 	address := common.HexToAddress("45dea0fb0bba44f4fcf290bba71fd57d7117cbb8")
 

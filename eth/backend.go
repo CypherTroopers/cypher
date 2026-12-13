@@ -93,8 +93,9 @@ type Ethereum struct {
 	gasPrice  *big.Int
 	etherbase common.Address
 
-	networkID     uint64
-	netRPCService *ethapi.PublicNetAPI
+	protocolVersions []uint
+	networkID        uint64
+	netRPCService    *ethapi.PublicNetAPI
 
 	p2pServer *p2p.Server
 	extIP     net.IP
@@ -106,6 +107,10 @@ type Ethereum struct {
 // New creates a new Ethereum object (including the
 // initialisation of the common Ethereum object)
 func New(stack *node.Node, config *Config) (*Ethereum, error) {
+	versions, err := ProtocolVersionsForStage(config.ProtocolStage)
+	if err != nil {
+		return nil, err
+	}
 	// Ensure configuration values are compatible and sane
 	if config.SyncMode == downloader.LightSync {
 		return nil, errors.New("can't run eth.Ethereum in light sync mode, use les.LightEthereum")
@@ -133,13 +138,12 @@ func New(stack *node.Node, config *Config) (*Ethereum, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, _, genesisErr := core.SetupGenesisKeyBlock(chainDb, config.GenesisKey)
-	if _, ok := genesisErr.(*params.ConfigCompatError); genesisErr != nil && !ok {
-		return nil, genesisErr
+	if _, _, err := core.SetupGenesisKeyBlock(chainDb, config.GenesisKey); err != nil {
+		return nil, err
 	}
-	chainConfig, genesisHash, _ := core.SetupGenesisBlock(chainDb, config.Genesis)
-	if _, ok := genesisErr.(*params.ConfigCompatError); genesisErr != nil && !ok {
-		return nil, genesisErr
+	chainConfig, genesisHash, err := core.SetupGenesisBlock(chainDb, config.Genesis)
+	if err != nil {
+		return nil, err
 	}
 	log.Info("Initialised chain configuration", "config", chainConfig)
 	chainConfig.RnetPort = config.RnetPort
@@ -161,6 +165,7 @@ func New(stack *node.Node, config *Config) (*Ethereum, error) {
 		accountManager:                  stack.AccountManager(),
 		engine:                          CreateConsensusEngine(stack, chainConfig, config),
 		closeBloomHandler:               make(chan struct{}),
+		protocolVersions:                versions,
 		networkID:                       config.NetworkId,
 		gasPrice:                        config.Miner.GasPrice,
 		etherbase:                       config.Miner.Etherbase,
@@ -176,7 +181,7 @@ func New(stack *node.Node, config *Config) (*Ethereum, error) {
 	if bcVersion != nil {
 		dbVer = fmt.Sprintf("%d", *bcVersion)
 	}
-	log.Info("Initialising Ethereum protocol", "versions", ProtocolVersions, "network", config.NetworkId, "dbversion", dbVer)
+	log.Info("Initialising Ethereum protocol", "versions", versions, "network", config.NetworkId, "dbversion", dbVer)
 
 	if !config.SkipBcVersionCheck {
 		if bcVersion != nil && *bcVersion > core.BlockChainVersion {
@@ -211,12 +216,6 @@ func New(stack *node.Node, config *Config) (*Ethereum, error) {
 	eth.blockchain, err = core.NewBlockChain(chainDb, cacheConfig, chainConfig, eth.engine, vmConfig, eth.shouldPreserve, &config.TxLookupLimit, eth.keyBlockChain)
 	if err != nil {
 		return nil, err
-	}
-	// Rewind the chain in case of an incompatible config upgrade.
-	if compat, ok := genesisErr.(*params.ConfigCompatError); ok {
-		log.Warn("Rewinding chain to upgrade configuration", "err", compat)
-		eth.blockchain.SetHead(compat.RewindTo)
-		rawdb.WriteChainConfig(chainDb, genesisHash, chainConfig)
 	}
 	eth.bloomIndexer.Start(eth.blockchain)
 
@@ -705,7 +704,7 @@ func (s *Ethereum) EventMux() *event.TypeMux                         { return s.
 func (s *Ethereum) Engine() consensus.Engine                         { return s.engine }
 func (s *Ethereum) ChainDb() ethdb.Database                          { return s.chainDb }
 func (s *Ethereum) IsListening() bool                                { return true } // Always listening
-func (s *Ethereum) EthVersion() int                                  { return int(ProtocolVersions[0]) }
+func (s *Ethereum) EthVersion() int                                  { return int(s.protocolVersions[0]) }
 func (s *Ethereum) NetVersion() uint64                               { return s.networkID }
 func (s *Ethereum) Downloader() *downloader.Downloader               { return s.protocolManager.downloader }
 func (s *Ethereum) Synced() bool                                     { return atomic.LoadUint32(&s.protocolManager.acceptTxs) == 1 }
@@ -719,8 +718,8 @@ func (s *Ethereum) GetCalcGasLimit() func(block *types.Block) uint64 { return s.
 // Protocols returns all the currently configured
 // network protocols to start.
 func (s *Ethereum) Protocols() []p2p.Protocol {
-	protos := make([]p2p.Protocol, len(ProtocolVersions))
-	for i, vsn := range ProtocolVersions {
+	protos := make([]p2p.Protocol, len(s.protocolVersions))
+	for i, vsn := range s.protocolVersions {
 		protos[i] = s.protocolManager.makeProtocol(vsn)
 		protos[i].Attributes = []enr.Entry{s.currentEthEntry()}
 		protos[i].DialCandidates = s.dialCandidates

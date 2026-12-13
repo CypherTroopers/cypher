@@ -18,6 +18,7 @@ package types
 
 import (
 	"container/heap"
+	"encoding/json"
 	"errors"
 	"io"
 	"math/big"
@@ -30,6 +31,8 @@ import (
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/rlp"
+
+	eth "github.com/ethereum/go-ethereum/core/types"
 )
 
 //go:generate gencodec -type txdata -field-override txdataMarshaling -out gen_tx_json.go
@@ -40,8 +43,11 @@ var (
 )
 
 type Transaction struct {
-	data txdata    // Consensus contents of a transaction
-	time time.Time // Time first seen locally (spam avoidance)
+	// typed owns the signed EIP-2718 envelope. data also exposes its common
+	// fields to legacy pool, wallet and transaction ordering code.
+	typed *eth.Transaction
+	data  txdata    // Consensus contents of a transaction
+	time  time.Time // Time first seen locally (spam avoidance)
 
 	// caches
 	hash atomic.Value
@@ -114,11 +120,17 @@ func newTransaction(nonce uint64, to *common.Address, amount *big.Int, gasLimit 
 
 // ChainId returns which chain id this transaction was signed for (if at all)
 func (tx *Transaction) ChainId() *big.Int {
+	if tx.typed != nil {
+		return tx.typed.ChainId()
+	}
 	return deriveChainId(tx.data.V)
 }
 
 // Protected returns whether the transaction is protected from replay protection.
 func (tx *Transaction) Protected() bool {
+	if tx.typed != nil {
+		return true
+	}
 	return isProtectedV(tx.data.V)
 }
 
@@ -133,13 +145,27 @@ func isProtectedV(V *big.Int) bool {
 
 // EncodeRLP implements rlp.Encoder
 func (tx *Transaction) EncodeRLP(w io.Writer) error {
+	if tx.typed != nil {
+		return tx.typed.EncodeRLP(w)
+	}
 	return rlp.Encode(w, &tx.data)
 }
 
 // DecodeRLP implements rlp.Decoder
 func (tx *Transaction) DecodeRLP(s *rlp.Stream) error {
-	_, size, _ := s.Kind()
-	err := s.Decode(&tx.data)
+	kind, size, err := s.Kind()
+	if err != nil {
+		return err
+	}
+	if kind != rlp.List {
+		raw, err := s.Bytes()
+		if err != nil {
+			return err
+		}
+		return tx.decodeTyped(raw)
+	}
+	*tx = Transaction{}
+	err = s.Decode(&tx.data)
 	if err == nil {
 		tx.size.Store(common.StorageSize(rlp.ListSize(size)))
 		tx.time = time.Now()
@@ -149,6 +175,9 @@ func (tx *Transaction) DecodeRLP(s *rlp.Stream) error {
 
 // MarshalJSON encodes the web3 RPC transaction format.
 func (tx *Transaction) MarshalJSON() ([]byte, error) {
+	if tx.typed != nil {
+		return tx.typed.MarshalJSON()
+	}
 	hash := tx.Hash()
 	data := tx.data
 	data.Hash = &hash
@@ -157,6 +186,19 @@ func (tx *Transaction) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON decodes the web3 RPC transaction format.
 func (tx *Transaction) UnmarshalJSON(input []byte) error {
+	var kind struct {
+		Type hexutil.Uint64 `json:"type"`
+	}
+	if err := json.Unmarshal(input, &kind); err != nil {
+		return err
+	}
+	if kind.Type != 0 {
+		var t eth.Transaction
+		if err := t.UnmarshalJSON(input); err != nil {
+			return err
+		}
+		return tx.setTyped(&t)
+	}
 	var dec txdata
 	if err := dec.UnmarshalJSON(input); err != nil {
 		return err
@@ -179,6 +221,13 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 		time: time.Now(),
 	}
 	return nil
+}
+
+// IsPlainTransferCandidate checks only signed fields. Whether the recipient
+// executes code depends on the active precompiles and the current state.
+func (tx *Transaction) IsPlainTransferCandidate() bool {
+	return tx.data.Recipient != nil && len(tx.data.Payload) == 0 && tx.Type() <= eth.DynamicFeeTxType &&
+		(tx.typed == nil || len(tx.typed.AccessList()) == 0)
 }
 
 func (tx *Transaction) Data() []byte       { return common.CopyBytes(tx.data.Payload) }
@@ -208,6 +257,9 @@ func (tx *Transaction) To() *common.Address {
 // Hash hashes the RLP encoding of tx.
 // It uniquely identifies the transaction.
 func (tx *Transaction) Hash() common.Hash {
+	if tx.typed != nil {
+		return common.Hash(tx.typed.Hash())
+	}
 	if hash := tx.hash.Load(); hash != nil {
 		return hash.(common.Hash)
 	}
@@ -219,6 +271,9 @@ func (tx *Transaction) Hash() common.Hash {
 // Size returns the true RLP encoded storage size of the transaction, either by
 // encoding and returning it, or returning a previsouly cached value.
 func (tx *Transaction) Size() common.StorageSize {
+	if tx.typed != nil {
+		return common.StorageSize(tx.typed.Size())
+	}
 	if size := tx.size.Load(); size != nil {
 		return size.(common.StorageSize)
 	}
@@ -235,6 +290,7 @@ func (tx *Transaction) Size() common.StorageSize {
 // XXX Rename message to something less arbitrary?
 func (tx *Transaction) AsMessage(s Signer) (Message, error) {
 	msg := Message{
+		typed:      tx.typed,
 		nonce:      tx.data.AccountNonce,
 		gasLimit:   tx.data.GasLimit,
 		gasPrice:   new(big.Int).Set(tx.data.Price),
@@ -252,6 +308,21 @@ func (tx *Transaction) AsMessage(s Signer) (Message, error) {
 // WithSignature returns a new transaction with the given signature.
 // This signature needs to be in the [R || S || V] format where V is 0 or 1.
 func (tx *Transaction) WithSignature(signer Signer, sig []byte) (*Transaction, error) {
+	if tx.typed != nil {
+		s, ok := signer.(EIP155Signer)
+		if !ok {
+			return nil, ErrInvalidChainId
+		}
+		signed, err := tx.typed.WithSignature(eth.LatestSignerForChainID(s.chainId), sig)
+		if err != nil {
+			return nil, err
+		}
+		t := new(Transaction)
+		if err := t.setTyped(signed); err != nil {
+			return nil, err
+		}
+		return t, nil
+	}
 	r, s, v, err := signer.SignatureValues(tx, sig)
 	if err != nil {
 		return nil, err
@@ -266,6 +337,9 @@ func (tx *Transaction) WithSignature(signer Signer, sig []byte) (*Transaction, e
 
 // Cost returns amount + gasprice * gaslimit.
 func (tx *Transaction) Cost() *big.Int {
+	if tx.typed != nil {
+		return tx.typed.Cost()
+	}
 	total := new(big.Int).Mul(tx.data.Price, new(big.Int).SetUint64(tx.data.GasLimit))
 	total.Add(total, tx.data.Amount)
 	return total
@@ -288,7 +362,7 @@ func (s Transactions) Swap(i, j int) { s[i], s[j] = s[j], s[i] }
 
 // GetRlp implements Rlpable and returns the i'th element of s in rlp.
 func (s Transactions) GetRlp(i int) []byte {
-	enc, _ := rlp.EncodeToBytes(s[i])
+	enc, _ := s[i].MarshalBinary()
 	return enc
 }
 
@@ -419,6 +493,7 @@ func (t *TransactionsByPriceAndNonce) Pop() {
 //
 // NOTE: In a future PR this will be removed.
 type Message struct {
+	typed      *eth.Transaction
 	to         *common.Address
 	from       common.Address
 	nonce      uint64
@@ -450,3 +525,77 @@ func (m Message) Gas() uint64          { return m.gasLimit }
 func (m Message) Nonce() uint64        { return m.nonce }
 func (m Message) Data() []byte         { return m.data }
 func (m Message) CheckNonce() bool     { return m.checkNonce }
+
+// MarshalBinary is the signed transaction for RPC and trie derivation.
+// Cypherium transports validated blob data inside block bodies, but EIP-4844
+// excludes that data from the signed hash and transaction root.
+func (tx *Transaction) MarshalBinary() ([]byte, error) {
+	if tx.typed != nil {
+		return tx.typed.WithoutBlobTxSidecar().MarshalBinary()
+	}
+	return rlp.EncodeToBytes(&tx.data)
+}
+
+func (tx *Transaction) UnmarshalBinary(raw []byte) error {
+	if len(raw) > 0 && raw[0] >= 0xc0 {
+		return rlp.DecodeBytes(raw, tx)
+	}
+	return tx.decodeTyped(raw)
+}
+
+func (tx *Transaction) decodeTyped(raw []byte) error {
+	if len(raw) < 2 || raw[0] == 0 || raw[0] > eth.SetCodeTxType {
+		return errors.New("invalid typed envelope")
+	}
+	t := new(eth.Transaction)
+	if err := t.UnmarshalBinary(raw); err != nil {
+		return err
+	}
+	return tx.setTyped(t)
+}
+
+// NewTypedTransaction wraps a newly constructed envelope for local signing.
+func NewTypedTransaction(data eth.TxData) *Transaction {
+	tx := new(Transaction)
+	if err := tx.setTyped(eth.NewTx(data)); err != nil {
+		panic(err)
+	}
+	return tx
+}
+
+func (tx *Transaction) setTyped(t *eth.Transaction) error {
+	if t.Type() == 0 || t.Type() > eth.SetCodeTxType {
+		return errors.New("unsupported transaction type")
+	}
+	v, r, s := t.RawSignatureValues()
+	*tx = Transaction{typed: t, time: time.Now(), data: txdata{
+		AccountNonce: t.Nonce(), Price: t.GasFeeCap(), GasLimit: t.Gas(), Recipient: (*common.Address)(t.To()),
+		Amount: t.Value(), Payload: t.Data(), V: v, R: r, S: s,
+	}}
+	return nil
+}
+
+func (tx *Transaction) Type() byte {
+	if tx.typed == nil {
+		return 0
+	}
+	return tx.typed.Type()
+}
+func (tx *Transaction) Typed() *eth.Transaction { return tx.typed }
+func (m Message) Typed() *eth.Transaction       { return m.typed }
+func (tx *Transaction) BlobGas() uint64 {
+	if tx.typed == nil {
+		return 0
+	}
+	return tx.typed.BlobGas()
+}
+func (tx *Transaction) EffectiveGasPrice(base *big.Int) *big.Int {
+	if tx.Type() < eth.DynamicFeeTxType || base == nil {
+		return tx.GasPrice()
+	}
+	price := new(big.Int).Add(base, tx.typed.GasTipCap())
+	if price.Cmp(tx.data.Price) > 0 {
+		return tx.GasPrice()
+	}
+	return price
+}

@@ -48,6 +48,7 @@ const (
 
 // Receipt represents the results of a transaction.
 type Receipt struct {
+	Type byte `json:"type"`
 	// Consensus fields: These fields are defined by the Yellow Paper
 	PostState         []byte `json:"root"`
 	Status            uint64 `json:"status"`
@@ -69,6 +70,7 @@ type Receipt struct {
 }
 
 type receiptMarshaling struct {
+	Type              hexutil.Uint64
 	PostState         hexutil.Bytes
 	Status            hexutil.Uint64
 	CumulativeGasUsed hexutil.Uint64
@@ -127,15 +129,49 @@ func NewReceipt(root []byte, failed bool, cumulativeGasUsed uint64) *Receipt {
 // EncodeRLP implements rlp.Encoder, and flattens the consensus fields of a receipt
 // into an RLP stream. If no post state is present, byzantium fork is assumed.
 func (r *Receipt) EncodeRLP(w io.Writer) error {
-	return rlp.Encode(w, &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs})
+	if r.Type == 0 {
+		return rlp.Encode(w, &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs})
+	}
+	raw, err := r.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	return rlp.Encode(w, raw)
+}
+
+func (r *Receipt) MarshalBinary() ([]byte, error) {
+	raw, err := rlp.EncodeToBytes(&receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs})
+	if r.Type != 0 {
+		raw = append([]byte{r.Type}, raw...)
+	}
+	return raw, err
 }
 
 // DecodeRLP implements rlp.Decoder, and loads the consensus fields of a receipt
 // from an RLP stream.
 func (r *Receipt) DecodeRLP(s *rlp.Stream) error {
 	var dec receiptRLP
-	if err := s.Decode(&dec); err != nil {
+	kind, _, err := s.Kind()
+	if err != nil {
 		return err
+	}
+	*r = Receipt{}
+	if kind == rlp.List {
+		if err := s.Decode(&dec); err != nil {
+			return err
+		}
+	} else {
+		raw, err := s.Bytes()
+		if err != nil {
+			return err
+		}
+		if len(raw) < 2 || raw[0] == 0 || raw[0] > 4 {
+			return errors.New("invalid typed receipt")
+		}
+		r.Type = raw[0]
+		if err := rlp.DecodeBytes(raw[1:], &dec); err != nil {
+			return err
+		}
 	}
 	if err := r.setStatus(dec.PostStateOrStatus); err != nil {
 		return err
@@ -195,12 +231,35 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 	for i, log := range r.Logs {
 		enc.Logs[i] = (*LogForStorage)(log)
 	}
+	if r.Type != 0 {
+		raw, err := rlp.EncodeToBytes(enc)
+		if err != nil {
+			return err
+		}
+		return rlp.Encode(w, append([]byte{r.Type}, raw...))
+	}
 	return rlp.Encode(w, enc)
 }
 
 // DecodeRLP implements rlp.Decoder, and loads both consensus and implementation
 // fields of a receipt from an RLP stream.
 func (r *ReceiptForStorage) DecodeRLP(s *rlp.Stream) error {
+	*r = ReceiptForStorage{}
+	kind, _, err := s.Kind()
+	if err != nil {
+		return err
+	}
+	if kind != rlp.List {
+		raw, err := s.Bytes()
+		if err != nil {
+			return err
+		}
+		if len(raw) < 2 || raw[0] == 0 || raw[0] > 4 {
+			return errors.New("invalid stored receipt envelope")
+		}
+		r.Type = raw[0]
+		return decodeStoredReceiptRLP(r, raw[1:])
+	}
 	// Retrieve the entire receipt blob as we need to try multiple decoders
 	blob, err := s.Raw()
 	if err != nil {
@@ -285,7 +344,7 @@ func (r Receipts) Len() int { return len(r) }
 
 // GetRlp returns the RLP encoding of one receipt from the list.
 func (r Receipts) GetRlp(i int) []byte {
-	bytes, err := rlp.EncodeToBytes(r[i])
+	bytes, err := r[i].MarshalBinary()
 	if err != nil {
 		panic(err)
 	}
@@ -303,6 +362,7 @@ func (r Receipts) DeriveFields(config *params.ChainConfig, hash common.Hash, num
 	}
 	for i := 0; i < len(r); i++ {
 		// The transaction hash can be retrieved from the transaction itself
+		r[i].Type = txs[i].Type()
 		r[i].TxHash = txs[i].Hash()
 
 		// block location fields

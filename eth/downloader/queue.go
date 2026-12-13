@@ -475,9 +475,10 @@ func (q *queue) ReserveReceipts(p *peerConnection, count int) (*fetchRequest, bo
 // to access the queue, so they already need a lock anyway.
 //
 // Returns:
-//   item     - the fetchRequest
-//   progress - whether any progress was made
-//   throttle - if the caller should throttle for a while
+//
+//	item     - the fetchRequest
+//	progress - whether any progress was made
+//	throttle - if the caller should throttle for a while
 func (q *queue) reserveHeaders(p *peerConnection, count int, taskPool map[common.Hash]*types.Header, taskQueue *prque.Prque,
 	pendPool map[string]*fetchRequest, kind uint) (*fetchRequest, bool, bool) {
 	// Short circuit if the pool has been depleted, or if the peer's already
@@ -487,6 +488,12 @@ func (q *queue) reserveHeaders(p *peerConnection, count int, taskPool map[common
 	}
 	if _, ok := pendPool[p.id]; ok {
 		return nil, false, false
+	}
+	// A peer may have expired old bodies and receipts, even if it has
+	// their headers. Read the advertised lower bound once per reservation.
+	var earliest uint64
+	if history, ok := p.peer.(interface{ EarliestBlock() uint64 }); ok && p.version >= 69 {
+		earliest = history.EarliestBlock()
 	}
 	// Retrieve a batch of tasks, skipping previously failed ones
 	send := make([]*types.Header, 0, count)
@@ -537,7 +544,7 @@ func (q *queue) reserveHeaders(p *peerConnection, count int, taskPool map[common
 		// Remove it from the task queue
 		taskQueue.PopItem()
 		// Otherwise unless the peer is known not to have the data, add to the retrieve list
-		if p.Lacks(header.Hash()) {
+		if header.Number.Uint64() < earliest || p.Lacks(header.Hash()) {
 			skip = append(skip, header)
 		} else {
 			send = append(send, header)

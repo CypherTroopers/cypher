@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io/ioutil"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -98,6 +99,32 @@ func runGeth(t *testing.T, args ...string) *testgeth {
 	tt.Run("cypher-test", args...)
 
 	return tt
+}
+
+func TestProtocolVersionSelection(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "cypher.toml")
+	if err := os.WriteFile(config, []byte("[Eth]\nProtocolStage = 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"default", nil, "69 68 67 66"},
+		{"configured", []string{"--config", config}, "66 65 64 63"},
+		{"override", []string{"--config", config, "--eth.stage", "2"}, "68 67 66 65 64"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--networkid", "16166"}, tc.args...)
+			cmd := runGeth(t, append(args, "version")...)
+			_, got := cmd.ExpectRegexp(`(?ms)^Protocol Versions: \[([0-9 ]+)\]\n.*^Network Id: 16166\n.*\z`)
+			cmd.ExpectExit()
+			if cmd.Err != nil || got[1] != tc.want {
+				t.Fatalf("advertised %q, want %q (exit %v)", got[1], tc.want, cmd.Err)
+			}
+		})
+	}
 }
 
 // waitForEndpoint attempts to connect to an RPC endpoint until it succeeds.

@@ -19,6 +19,7 @@ package keystore
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io/ioutil"
 	"os"
@@ -49,7 +50,7 @@ func TestKeyStorePlain(t *testing.T) {
 	defer os.RemoveAll(dir)
 
 	pass := "" // not used but required by API
-	k1, account, err := storeNewKey(ks, rand.Reader, pass)
+	k1, account, err := storeNewKey(ks, rand.Reader, pass, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +71,7 @@ func TestKeyStorePassphrase(t *testing.T) {
 	defer os.RemoveAll(dir)
 
 	pass := "foo"
-	k1, account, err := storeNewKey(ks, rand.Reader, pass)
+	k1, account, err := storeNewKey(ks, rand.Reader, pass, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +92,7 @@ func TestKeyStorePassphraseDecryptionFail(t *testing.T) {
 	defer os.RemoveAll(dir)
 
 	pass := "foo"
-	k1, account, err := storeNewKey(ks, rand.Reader, pass)
+	k1, account, err := storeNewKey(ks, rand.Reader, pass, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +138,7 @@ type KeyStoreTestV1 struct {
 
 func TestV3_PBKDF2_1(t *testing.T) {
 	t.Parallel()
-	tests := loadKeyStoreTestV3("testdata/v3_test_vector.json", t)
+	tests := loadKeyVectors(t).V3
 	testDecryptV3(tests["wikipage_test_vector_pbkdf2"], t)
 }
 
@@ -172,7 +173,7 @@ func TestV3_PBKDF2_4(t *testing.T) {
 
 func TestV3_Scrypt_1(t *testing.T) {
 	t.Parallel()
-	tests := loadKeyStoreTestV3("testdata/v3_test_vector.json", t)
+	tests := loadKeyVectors(t).V3
 	testDecryptV3(tests["wikipage_test_vector_scrypt"], t)
 }
 
@@ -185,15 +186,18 @@ func TestV3_Scrypt_2(t *testing.T) {
 
 func TestV1_1(t *testing.T) {
 	t.Parallel()
-	tests := loadKeyStoreTestV1("testdata/v1_test_vector.json", t)
+	tests := loadKeyVectors(t).V1
 	testDecryptV1(tests["test1"], t)
 }
 
 func TestV1_2(t *testing.T) {
 	t.Parallel()
-	ks := &keyStorePassphrase{"testdata/v1", LightScryptN, LightScryptP, true}
+	ks := &keyStorePassphrase{t.TempDir(), LightScryptN, LightScryptP, true}
 	addr := common.HexToAddress("cb61d5a9c4896fb9658090b597ef0e7be6f7b67e")
-	file := "testdata/v1/cb61d5a9c4896fb9658090b597ef0e7be6f7b67e/cb61d5a9c4896fb9658090b597ef0e7be6f7b67e"
+	file := filepath.Join(ks.keysDirPath, "v1")
+	if err := os.WriteFile(file, loadKeyVectors(t).V1File, 0600); err != nil {
+		t.Fatal(err)
+	}
 	k, err := ks.GetKey(addr, file, "g")
 	if err != nil {
 		t.Fatal(err)
@@ -206,7 +210,7 @@ func TestV1_2(t *testing.T) {
 }
 
 func testDecryptV3(test KeyStoreTestV3, t *testing.T) {
-	privBytes, _, err := decryptKeyV3(&test.Json, test.Password)
+	privBytes, _, _, err := decryptKeyV3(&test.Json, test.Password)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +221,7 @@ func testDecryptV3(test KeyStoreTestV3, t *testing.T) {
 }
 
 func testDecryptV1(test KeyStoreTestV1, t *testing.T) {
-	privBytes, _, err := decryptKeyV1(&test.Json, test.Password)
+	privBytes, _, _, err := decryptKeyV1(&test.Json, test.Password)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,13 +240,20 @@ func loadKeyStoreTestV3(file string, t *testing.T) map[string]KeyStoreTestV3 {
 	return tests
 }
 
-func loadKeyStoreTestV1(file string, t *testing.T) map[string]KeyStoreTestV1 {
-	tests := make(map[string]KeyStoreTestV1)
-	err := common.LoadJSON(file, &tests)
-	if err != nil {
+type keyVectors struct {
+	V1     map[string]KeyStoreTestV1
+	V3     map[string]KeyStoreTestV3
+	Light  json.RawMessage
+	V1File json.RawMessage
+}
+
+func loadKeyVectors(t *testing.T) keyVectors {
+	t.Helper()
+	var v keyVectors
+	if err := common.LoadJSON("testdata/key_vectors.json", &v); err != nil {
 		t.Fatal(err)
 	}
-	return tests
+	return v
 }
 
 func TestKeyForDirectICAP(t *testing.T) {
@@ -255,12 +266,12 @@ func TestKeyForDirectICAP(t *testing.T) {
 
 func TestV3_31_Byte_Key(t *testing.T) {
 	t.Parallel()
-	tests := loadKeyStoreTestV3("testdata/v3_test_vector.json", t)
+	tests := loadKeyVectors(t).V3
 	testDecryptV3(tests["31_byte_key"], t)
 }
 
 func TestV3_30_Byte_Key(t *testing.T) {
 	t.Parallel()
-	tests := loadKeyStoreTestV3("testdata/v3_test_vector.json", t)
+	tests := loadKeyVectors(t).V3
 	testDecryptV3(tests["30_byte_key"], t)
 }

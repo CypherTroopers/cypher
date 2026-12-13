@@ -107,6 +107,22 @@ func makedag(ctx *cli.Context) error {
 }
 
 func version(ctx *cli.Context) error {
+	cfg := gethConfig{Eth: eth.DefaultConfig, Node: defaultNodeConfig()}
+	if file := ctx.GlobalString(configFileFlag.Name); file != "" {
+		if err := loadConfig(file, &cfg); err != nil {
+			return err
+		}
+	}
+	if ctx.GlobalIsSet(utils.EthStageFlag.Name) {
+		cfg.Eth.ProtocolStage = ctx.GlobalUint64(utils.EthStageFlag.Name)
+	}
+	if ctx.GlobalIsSet(utils.NetworkIdFlag.Name) {
+		cfg.Eth.NetworkId = ctx.GlobalUint64(utils.NetworkIdFlag.Name)
+	}
+	versions, err := eth.ProtocolVersionsForStage(cfg.Eth.ProtocolStage)
+	if err != nil {
+		return err
+	}
 	fmt.Println(strings.Title(clientIdentifier))
 	fmt.Println("Version:", params.VersionWithMeta)
 	if gitCommit != "" {
@@ -117,8 +133,9 @@ func version(ctx *cli.Context) error {
 	}
 	fmt.Println("Cypher Version:", params.CypherVersion)
 	fmt.Println("Architecture:", runtime.GOARCH)
-	fmt.Println("Protocol Versions:", eth.ProtocolVersions)
-	fmt.Println("Network Id:", eth.DefaultConfig.NetworkId)
+	fmt.Println("Protocol Versions:", versions)
+	fmt.Println("Supported Protocol Versions:", eth.ProtocolVersions)
+	fmt.Println("Network Id:", cfg.Eth.NetworkId)
 	fmt.Println("Go Version:", runtime.Version())
 	fmt.Println("Operating System:", runtime.GOOS)
 	fmt.Printf("GOPATH=%s\n", os.Getenv("GOPATH"))

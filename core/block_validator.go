@@ -53,6 +53,9 @@ func NewBlockValidator(config *params.ChainConfig, blockchain *BlockChain, engin
 // header's transaction and uncle roots. The headers are assumed to be already
 // validated at this point.
 func (v *BlockValidator) ValidateBody(block *types.Block) error {
+	if err := ValidateExecutionBody(v.config, block); err != nil {
+		return err
+	}
 	mainnet := params.IsCypheriumMainnet(v.config, v.bc.Genesis().Hash())
 	if mainnet && params.IsBadBlock(block.NumberU64(), block.Hash()) {
 		return fmt.Errorf("transaction root hash mismatch: number:%x, has:%x", params.BadBlockNumber, params.BadBlockHash)

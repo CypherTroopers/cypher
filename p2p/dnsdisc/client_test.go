@@ -20,18 +20,19 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"errors"
+	"math/big"
 	"math/rand"
 	"reflect"
 	"testing"
 	"time"
 
-	"github.com/davecgh/go-spew/spew"
 	"github.com/cypherium/cypher/common/mclock"
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/internal/testlog"
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/p2p/enode"
 	"github.com/cypherium/cypher/p2p/enr"
+	"github.com/davecgh/go-spew/spew"
 )
 
 const (
@@ -233,7 +234,7 @@ func TestIteratorRootRecheckOnFail(t *testing.T) {
 
 // updateSomeNodes applies ENR updates to some of the given nodes.
 func updateSomeNodes(keySeed int64, nodes []*enode.Node) {
-	keys := testKeys(nodesSeed1, len(nodes))
+	keys := testKeys(keySeed, len(nodes))
 	for i, n := range nodes[:len(nodes)/2] {
 		r := n.Record()
 		r.Set(enr.IP{127, 0, 0, 1})
@@ -334,7 +335,14 @@ func testKeys(seed int64, n int) []*ecdsa.PrivateKey {
 	rand := rand.New(rand.NewSource(seed))
 	keys := make([]*ecdsa.PrivateKey, n)
 	for i := 0; i < n; i++ {
-		key, err := ecdsa.GenerateKey(crypto.S256(), rand)
+		// Reproduce the original DNS vectors deterministically. Newer Go
+		// versions no longer derive the same keys from a seeded reader.
+		var buf [40]byte
+		rand.Read(buf[:])
+		scalar := new(big.Int).SetBytes(buf[:])
+		scalar.Mod(scalar, new(big.Int).Sub(crypto.S256().Params().N, big.NewInt(1)))
+		scalar.Add(scalar, big.NewInt(1))
+		key, err := crypto.ToECDSA(scalar.FillBytes(buf[:32]))
 		if err != nil {
 			panic("can't generate key: " + err.Error())
 		}

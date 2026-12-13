@@ -31,7 +31,6 @@ import (
 	"github.com/cypherium/cypher/core/vm"
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/params"
-	"github.com/cypherium/cypher/tests"
 	"gopkg.in/urfave/cli.v1"
 )
 
@@ -191,7 +190,7 @@ func Main(ctx *cli.Context) error {
 	}
 	// Construct the chainconfig
 	var chainConfig *params.ChainConfig
-	if cConf, extraEips, err := tests.GetChainConfig(ctx.String(ForknameFlag.Name)); err != nil {
+	if cConf, extraEips, err := GetChainConfig(ctx.String(ForknameFlag.Name)); err != nil {
 		return NewError(ErrorVMConfig, fmt.Errorf("Failed constructing chain configuration: %v", err))
 	} else {
 		chainConfig = cConf

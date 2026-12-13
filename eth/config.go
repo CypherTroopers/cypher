@@ -58,6 +58,7 @@ var DefaultConfig = Config{
 		DatasetsLockMmap: false,
 	},
 	NetworkId:               1,
+	ProtocolStage:           3,
 	LightPeers:              100,
 	UltraLightFraction:      75,
 	DatabaseCache:           512,
@@ -109,8 +110,9 @@ type Config struct {
 	Genesis    *core.Genesis    `toml:",omitempty"`
 
 	// Protocol options
-	NetworkId uint64 // Network ID to use for selecting peers to connect to
-	SyncMode  downloader.SyncMode
+	ProtocolStage uint64 // Local devp2p rollout stage (1-3)
+	NetworkId     uint64 // Network ID to use for selecting peers to connect to
+	SyncMode      downloader.SyncMode
 
 	// This can be set to list of enrtree:// URLs which will be queried for
 	// for nodes to connect to.

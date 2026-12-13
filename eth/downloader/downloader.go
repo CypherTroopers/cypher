@@ -557,9 +557,11 @@ func (d *Downloader) syncWithPeer(p *peerConnection, hash common.Hash, td *big.I
 		func() error { return d.fetchReceipts(origin + 1) },        // Receipts are retrieved during fast sync
 		func() error { return d.processHeaders(origin+1, pivot, td) },
 	}
-	if mode == FastSync {
+	// A short fast sync has no pivot. Replay every block on genesis state
+	// without starting a competing state download for the same head.
+	if mode == FastSync && pivot != 0 {
 		fetchers = append(fetchers, func() error { return d.processFastSyncContent(latest) })
-	} else if mode == FullSync {
+	} else if mode == FullSync || mode == FastSync {
 		fetchers = append(fetchers, d.processFullSyncContent)
 	}
 	return d.spawnSync(fetchers)

@@ -17,11 +17,15 @@
 package t8ntool
 
 import (
+	"encoding/hex"
 	"fmt"
 	"math/big"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/cypherium/cypher/common"
+	"github.com/cypherium/cypher/common/hexutil"
 	"github.com/cypherium/cypher/common/math"
 	"github.com/cypherium/cypher/consensus/misc"
 	"github.com/cypherium/cypher/core"
@@ -99,16 +103,15 @@ func (pre *Prestate) Apply(vmConfig vm.Config, chainConfig *params.ChainConfig,
 		return h
 	}
 	var (
-		statedb        = MakePreState(rawdb.NewMemoryDatabase(), pre.Pre)
-		privateStatedb = MakePreState(rawdb.NewMemoryDatabase(), pre.Pre) // private state db
-		signer         = types.MakeSigner(chainConfig, new(big.Int).SetUint64(pre.Env.Number))
-		gaspool        = new(core.GasPool)
-		blockHash      = common.Hash{0x13, 0x37}
-		rejectedTxs    []int
-		includedTxs    types.Transactions
-		gasUsed        = uint64(0)
-		receipts       = make(types.Receipts, 0)
-		txIndex        = 0
+		statedb     = MakePreState(rawdb.NewMemoryDatabase(), pre.Pre)
+		signer      = types.MakeSigner(chainConfig, new(big.Int).SetUint64(pre.Env.Number))
+		gaspool     = new(core.GasPool)
+		blockHash   = common.Hash{0x13, 0x37}
+		rejectedTxs []int
+		includedTxs types.Transactions
+		gasUsed     = uint64(0)
+		receipts    = make(types.Receipts, 0)
+		txIndex     = 0
 	)
 	gaspool.AddGas(pre.Env.GasLimit)
 	vmContext := vm.Context{
@@ -148,7 +151,7 @@ func (pre *Prestate) Apply(vmConfig vm.Config, chainConfig *params.ChainConfig,
 		vmContext.GasPrice = msg.GasPrice()
 		vmContext.Origin = msg.From()
 
-		evm := vm.NewEVM(vmContext, statedb, privateStatedb, chainConfig, vmConfig)
+		evm := vm.NewEVM(vmContext, statedb, chainConfig, vmConfig)
 		snapshot := statedb.Snapshot()
 		// (ret []byte, usedGas uint64, failed bool, err error)
 		msgResult, err := core.ApplyMessage(evm, msg, gaspool)
@@ -231,6 +234,101 @@ func (pre *Prestate) Apply(vmConfig vm.Config, chainConfig *params.ChainConfig,
 		Rejected:    rejectedTxs,
 	}
 	return statedb, execRs, nil
+}
+
+// StateTest is a GeneralStateTests vector. All variants start from the same
+// allocation and select their own gas limit, value and input by index.
+type StateTest struct {
+	Prestate
+	Tx struct {
+		GasPrice   *math.HexOrDecimal256    `json:"gasPrice"`
+		Nonce      math.HexOrDecimal64      `json:"nonce"`
+		To         string                   `json:"to"`
+		Data       []string                 `json:"data"`
+		GasLimit   []math.HexOrDecimal64    `json:"gasLimit"`
+		Value      []string                 `json:"value"`
+		PrivateKey hexutil.Bytes            `json:"secretKey"`
+		Sender     common.UnprefixedAddress `json:"sender"`
+	} `json:"transaction"`
+	Post map[string][]struct {
+		Root      common.UnprefixedHash          `json:"hash"`
+		Logs      common.UnprefixedHash          `json:"logs"`
+		Indexes   struct{ Data, Gas, Value int } `json:"indexes"`
+		Exception string                         `json:"expectException"`
+	} `json:"post"`
+}
+
+func (test *StateTest) Run(fork string, index int, cfg vm.Config) (*state.StateDB, error) {
+	chain, eips, err := GetChainConfig(fork)
+	if err != nil {
+		return nil, err
+	}
+	cfg.ExtraEips = eips
+	if index < 0 || index >= len(test.Post[fork]) {
+		return nil, fmt.Errorf("invalid post index %d", index)
+	}
+	post, tx, env := test.Post[fork][index], test.Tx, test.Env
+	i := post.Indexes
+	if i.Data < 0 || i.Data >= len(tx.Data) || i.Value < 0 || i.Value >= len(tx.Value) || i.Gas < 0 || i.Gas >= len(tx.GasLimit) {
+		return nil, fmt.Errorf("transaction indexes out of bounds: %+v", i)
+	}
+	if tx.GasPrice == nil || env.Difficulty == nil {
+		return nil, fmt.Errorf("missing gasPrice or currentDifficulty")
+	}
+	from := common.Address(tx.Sender)
+	if len(tx.PrivateKey) > 0 {
+		key, err := crypto.ToECDSA(tx.PrivateKey)
+		if err != nil {
+			return nil, err
+		}
+		from = crypto.PubkeyToAddress(key.PublicKey)
+	}
+	var to *common.Address
+	if tx.To != "" {
+		if !common.IsHexAddress(tx.To) {
+			return nil, fmt.Errorf("invalid recipient %q", tx.To)
+		}
+		recipient := common.HexToAddress(tx.To)
+		to = &recipient
+	}
+	data, err := hex.DecodeString(strings.TrimPrefix(tx.Data[i.Data], "0x"))
+	if err != nil {
+		return nil, err
+	}
+	value := new(big.Int)
+	if s := tx.Value[i.Value]; s != "0x" {
+		var ok bool
+		value, ok = math.ParseBig256(s)
+		if !ok {
+			return nil, fmt.Errorf("invalid value %q", s)
+		}
+	}
+	msg := types.NewMessage(from, to, uint64(tx.Nonce), value, uint64(tx.GasLimit[i.Gas]), (*big.Int)(tx.GasPrice), data, true)
+	header := &types.Header{Number: new(big.Int).SetUint64(env.Number), Time: env.Timestamp, Difficulty: env.Difficulty, GasLimit: env.GasLimit}
+	ctx := core.NewEVMContext(msg, header, nil, &env.Coinbase)
+	ctx.GetHash = func(n uint64) common.Hash { return crypto.Keccak256Hash([]byte(strconv.FormatUint(n, 10))) }
+	db := MakePreState(rawdb.NewMemoryDatabase(), test.Pre)
+	rev := db.Snapshot()
+	_, err = core.ApplyMessage(vm.NewEVM(ctx, db, chain, cfg), msg, new(core.GasPool).AddGas(env.GasLimit))
+	if err != nil {
+		db.RevertToSnapshot(rev)
+	}
+	if (post.Exception != "") != (err != nil) {
+		return db, fmt.Errorf("transaction exception mismatch: got %v, want %q", err, post.Exception)
+	}
+	deleteEmpty := chain.IsEIP158(header.Number)
+	if _, err := db.Commit(deleteEmpty); err != nil {
+		return db, err
+	}
+	// Touch the coinbase after SELFDESTRUCT has been processed.
+	db.AddBalance(env.Coinbase, new(big.Int))
+	if root := db.IntermediateRoot(deleteEmpty); root != common.Hash(post.Root) {
+		return db, fmt.Errorf("post state root mismatch: got %x, want %x", root, post.Root)
+	}
+	if logs := rlpHash(db.Logs()); logs != common.Hash(post.Logs) {
+		return db, fmt.Errorf("logs hash mismatch: got %x, want %x", logs, post.Logs)
+	}
+	return db, nil
 }
 
 func MakePreState(db ethdb.Database, accounts core.GenesisAlloc) *state.StateDB {

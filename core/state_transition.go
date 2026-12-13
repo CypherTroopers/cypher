@@ -17,12 +17,22 @@
 package core
 
 import (
+	"errors"
 	"math"
 	"math/big"
+	"slices"
 
 	"github.com/cypherium/cypher/common"
+	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/core/vm"
 	"github.com/cypherium/cypher/params"
+
+	ethcommon "github.com/ethereum/go-ethereum/common"
+	ethcore "github.com/ethereum/go-ethereum/core"
+	eth "github.com/ethereum/go-ethereum/core/types"
+	ethvm "github.com/ethereum/go-ethereum/core/vm"
+	ethparams "github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
 )
 
 /*
@@ -36,8 +46,10 @@ The state transitioning model does all the necessary work to work out a valid ne
 3) Create a new state object if the recipient is \0*32
 4) Value transfer
 == If contract creation ==
-  4a) Attempt to run transaction data
-  4b) If valid, use result as code for the new state object
+
+	4a) Attempt to run transaction data
+	4b) If valid, use result as code for the new state object
+
 == end ==
 5) Run Script section
 6) Derive new state root
@@ -197,20 +209,47 @@ func (st *StateTransition) preCheck() error {
 	return st.buyGas()
 }
 
+// ErrTransferPrice rejects a signed price that would change the flat fee.
+var ErrTransferPrice = errors.New("ordinary CPH transfers require an effective gas price of 1 gwei")
+
+// IsFixedTransferRecipient also checks precompiles, which have no account
+// bytecode. Callers must exclude calldata, access lists, blobs and authorizations.
+// Always check the state immediately preceding the transaction during replay.
+func IsFixedTransferRecipient(c *params.ChainConfig, n *big.Int, db vm.StateDB, to *common.Address) bool {
+	if to == nil || !c.IsFixedTransfer(n) || db.GetCodeSize(*to) != 0 {
+		return false
+	}
+	addr := ethcommon.Address(*to)
+	if addr == ethparams.SystemAddress || (c.IsPrague(n) && addr == ethparams.HistoryStorageAddress) {
+		return false
+	}
+	rules := c.ExecutionConfig(n).Rules(n, c.IsShanghai(n), 0)
+	return !slices.Contains(ethvm.ActivePrecompiles(rules), addr)
+}
+
 // TransitionDb will transition the state by applying the current message and
 // returning the evm execution result with following fields.
 //
-// - used gas:
-//      total gas used (including gas being refunded)
-// - returndata:
-//      the returned data from evm
-// - concrete execution error:
-//      various **EVM** error which aborts the execution,
-//      e.g. ErrOutOfGas, ErrExecutionReverted
+//   - used gas:
+//     total gas used (including gas being refunded)
+//   - returndata:
+//     the returned data from evm
+//   - concrete execution error:
+//     various **EVM** error which aborts the execution,
+//     e.g. ErrOutOfGas, ErrExecutionReverted
 //
 // However if any consensus issue encountered, return the error directly with
 // nil evm execution result.
 func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
+	if st.evm.Execution != nil {
+		return st.executeBerlin()
+	}
+	if m, ok := st.msg.(interface{ Typed() *eth.Transaction }); ok && m.Typed() != nil {
+		return nil, ethcore.ErrTxTypeNotSupported
+	}
+	if st.msg.CheckNonce() && len(st.data) == 0 && IsFixedTransferRecipient(st.evm.ChainConfig(), st.evm.BlockNumber, st.state, st.msg.To()) && st.gasPrice.Cmp(big.NewInt(params.TransferGasPrice)) != 0 {
+		return nil, ErrTransferPrice
+	}
 	// First check this message satisfies all consensus rules before
 	// applying the message. The rules include these clauses
 	//
@@ -284,4 +323,125 @@ func (st *StateTransition) refundGas() {
 // gasUsed returns the amount of gas used up by the state transition.
 func (st *StateTransition) gasUsed() uint64 {
 	return st.initialGas - st.gas
+}
+
+// executionMessage validates 256-bit bounds before entering the EVM. Signed
+// envelopes use the upstream signature and effective-price calculation.
+func executionMessage(msg Message, chainID, baseFee *big.Int) (*ethcore.Message, error) {
+	if m, ok := msg.(interface{ Typed() *eth.Transaction }); ok && m.Typed() != nil {
+		return ethcore.TransactionToMessage(m.Typed(), eth.LatestSignerForChainID(chainID), baseFee)
+	}
+	if msg.Value().Sign() < 0 || msg.GasPrice().Sign() < 0 || msg.Value().BitLen() > 256 || msg.GasPrice().BitLen() > 256 {
+		return nil, errors.New("transaction value or gas price outside uint256")
+	}
+	price := uint256.MustFromBig(msg.GasPrice())
+	m := &ethcore.Message{From: ethcommon.Address(msg.From()), To: (*ethcommon.Address)(msg.To()), Nonce: msg.Nonce(),
+		GasLimit: msg.Gas(), Value: uint256.MustFromBig(msg.Value()), Data: msg.Data(),
+		GasPrice: price, GasFeeCap: price, GasTipCap: price}
+	if !msg.CheckNonce() {
+		m.SkipNonceCheck().SkipEOACheck().SkipGasLimitCapCheck()
+		if call, ok := msg.(interface{ CallOptions() *ethcore.Message }); ok {
+			if opts := call.CallOptions(); opts != nil {
+				m.AccessList, m.SetCodeAuthorizations = opts.AccessList, opts.SetCodeAuthorizations
+				m.BlobHashes, m.BlobGasFeeCap = opts.BlobHashes, opts.BlobGasFeeCap
+				if opts.GasFeeCap != nil {
+					m.GasFeeCap, m.GasTipCap = opts.GasFeeCap, opts.GasTipCap
+					price := m.GasTipCap.ToBig()
+					if baseFee != nil {
+						price.Add(price, baseFee)
+					}
+					if price.Cmp(m.GasFeeCap.ToBig()) > 0 {
+						price = m.GasFeeCap.ToBig()
+					}
+					m.GasPrice = uint256.MustFromBig(price)
+				}
+			}
+		}
+	}
+	return m, nil
+}
+
+func executionTxError(err error) error {
+	switch {
+	case errors.Is(err, ethcore.ErrIntrinsicGas), errors.Is(err, ethcore.ErrFloorDataGas):
+		return ErrIntrinsicGas
+	case errors.Is(err, ethcore.ErrNonceTooLow):
+		return ErrNonceTooLow
+	case errors.Is(err, ethcore.ErrNonceTooHigh):
+		return ErrNonceTooHigh
+	case errors.Is(err, ethcore.ErrGasLimitReached):
+		return ErrGasLimitReached
+	case errors.Is(err, ethcore.ErrInsufficientFunds):
+		return ErrInsufficientFunds
+	default:
+		return err
+	}
+}
+
+func (st *StateTransition) executeBerlin() (*ExecutionResult, error) {
+	evm := st.evm.Execution
+	msg, err := executionMessage(st.msg, st.evm.ChainConfig().ChainID, st.evm.BaseFee)
+	if err != nil {
+		return nil, err
+	}
+	c, n := st.evm.ChainConfig(), st.evm.BlockNumber
+	if (msg.BlobHashes != nil || msg.BlobGasFeeCap != nil) && !c.IsBlob(n) {
+		return nil, ethcore.ErrTxTypeNotSupported
+	}
+	if len(msg.Data) == 0 && len(msg.AccessList) == 0 && msg.SetCodeAuthorizations == nil && msg.BlobHashes == nil &&
+		IsFixedTransferRecipient(c, n, st.state, st.msg.To()) {
+		if st.msg.CheckNonce() && !msg.GasPrice.Eq(uint256.NewInt(params.TransferGasPrice)) {
+			return nil, ErrTransferPrice
+		}
+		// Never burn more than the transfer pays. Only the transaction-local
+		// context changes. The header and every contract keep the real base fee.
+		if evm.Context.BaseFee.Cmp(big.NewInt(params.TransferGasPrice)) > 0 {
+			evm.Context.BaseFee = big.NewInt(params.TransferGasPrice)
+		}
+	}
+	evm.Config.NoBaseFee = !st.msg.CheckNonce()
+	// EIP-3607 starts with London on this chain.
+	if !evm.GetRules().IsLondon {
+		msg.SkipEOACheck()
+	}
+	res, err := ethcore.ApplyMessage(evm, msg, ethcore.NewGasPool(st.gp.Gas()))
+	if err != nil {
+		return nil, executionTxError(err)
+	}
+	if err = st.gp.SubGas(res.UsedGas); err != nil {
+		return nil, err
+	}
+	return &ExecutionResult{UsedGas: res.UsedGas, Err: vm.ExecutionError(res.Err), ReturnData: res.ReturnData}, nil
+}
+
+// Use the same gas rules in the pool and in imported blocks. In particular
+// EIP-2028 becomes effective here at Berlin, without repricing past blocks.
+func validateExecutionGas(c *params.ChainConfig, n *big.Int, tx *types.Transaction, code []byte) error {
+	rules := c.ExecutionConfig(n).Rules(n, c.IsShanghai(n), 0)
+	if err := ethcore.CheckGasLimitCap(tx.Gas(), rules); err != nil {
+		return err
+	}
+	if rules.IsLondon && len(code) != 0 {
+		if _, ok := eth.ParseDelegation(code); !rules.IsPrague || !ok {
+			return ethcore.ErrSenderNoEOA
+		}
+	}
+	msg, err := tx.AsMessage(types.MakeSigner(c, n))
+	if err != nil {
+		return err
+	}
+	m, err := executionMessage(msg, c.ChainID, nil)
+	if err != nil {
+		return err
+	}
+	if m.GasFeeCap.Cmp(m.GasTipCap) < 0 {
+		return ethcore.ErrTipAboveFeeCap
+	}
+	if m.To == nil {
+		if err := ethvm.CheckMaxInitCodeSize(&rules, uint64(len(m.Data))); err != nil {
+			return err
+		}
+	}
+	_, _, err = ethcore.CheckIntrinsicGas(m.Data, m.AccessList, m.SetCodeAuthorizations, m.From, m.To, m.Value, m.GasLimit, rules, false)
+	return executionTxError(err)
 }

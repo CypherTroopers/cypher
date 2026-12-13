@@ -203,6 +203,7 @@ func (api *PrivateDebugAPI) traceChain(ctx context.Context, start, end *types.Bl
 			for task := range tasks {
 				signer := types.MakeSigner(api.eth.blockchain.Config(), task.block.Number())
 
+				core.PrepareExecutionState(api.eth.blockchain.Config(), task.block.Header(), task.statedb)
 				// Trace all the transactions contained within
 				for i, tx := range task.block.Transactions() {
 					msg, _ := tx.AsMessage(signer)
@@ -458,6 +459,7 @@ func (api *PrivateDebugAPI) traceBlock(ctx context.Context, block *types.Block, 
 	if err != nil {
 		return nil, err
 	}
+	core.PrepareExecutionState(api.eth.blockchain.Config(), block.Header(), statedb)
 	// Execute all the transaction contained within the block concurrently
 	var (
 		signer = types.MakeSigner(api.eth.blockchain.Config(), block.Number())
@@ -559,6 +561,7 @@ func (api *PrivateDebugAPI) standardTraceBlockToFile(ctx context.Context, block 
 	}
 	logConfig.Debug = true
 
+	core.PrepareExecutionState(api.eth.blockchain.Config(), block.Header(), statedb)
 	// Execute transaction, either tracing all or just the requested one
 	var (
 		signer = types.MakeSigner(api.eth.blockchain.Config(), block.Number())
@@ -801,6 +804,7 @@ func (api *PrivateDebugAPI) computeTxEnv(blockHash common.Hash, txIndex int, ree
 		return nil, vm.Context{}, nil, err
 	}
 
+	core.PrepareExecutionState(api.eth.blockchain.Config(), block.Header(), statedb)
 	if txIndex == 0 && len(block.Transactions()) == 0 {
 		return nil, vm.Context{}, statedb, nil
 	}

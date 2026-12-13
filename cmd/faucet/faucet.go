@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with go-ethereum. If not, see <http://www.gnu.org/licenses/>.
 
-// faucet is a Ether faucet backed by a light client.
+// faucet is a faucet backed by a Cypher full node.
 package main
 
 //go:generate go-bindata -nometadata -o website.go faucet.html
@@ -41,18 +41,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cypherium/cypher/accounts/abi/bind"
-
 	"github.com/cypherium/cypher/accounts"
 	"github.com/cypherium/cypher/accounts/keystore"
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/core"
 	"github.com/cypherium/cypher/core/types"
+	"github.com/cypherium/cypher/crypto/bls"
 	"github.com/cypherium/cypher/eth"
 	"github.com/cypherium/cypher/eth/downloader"
 	"github.com/cypherium/cypher/ethclient"
 	"github.com/cypherium/cypher/ethstats"
-	"github.com/cypherium/cypher/les"
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/node"
 	"github.com/cypherium/cypher/p2p"
@@ -96,6 +94,9 @@ var (
 )
 
 func main() {
+	if err := bls.Init(bls.CurveFp254BNb); err != nil {
+		log.Crit("BLS initialization failed", "err", err)
+	}
 	// Parse the flags and set up the logger to print everything requested
 	flag.Parse()
 	log.Root().SetHandler(log.LvlFilterHandler(log.Lvl(*logFlag), log.StreamHandler(os.Stderr, log.TerminalFormat(true))))
@@ -151,6 +152,13 @@ func main() {
 	if err = json.Unmarshal(blob, genesis); err != nil {
 		log.Crit("Failed to parse genesis block json", "err", err)
 	}
+	keyGenesis := new(core.GenesisKey)
+	if err := json.Unmarshal(blob, keyGenesis); err != nil {
+		log.Crit("Failed to parse key genesis", "err", err)
+	}
+	if keyGenesis.Config == nil || len(keyGenesis.Config.GenCommittee) == 0 {
+		log.Crit("Genesis must specify the initial committee")
+	}
 	// Convert the bootnodes to internal enode representations
 	var enodes []*discv5.Node
 	for _, boot := range strings.Split(*bootFlag, ",") {
@@ -177,8 +185,8 @@ func main() {
 	if err := ks.Unlock(acc, pass); err != nil {
 		log.Crit("Failed to unlock faucet signer account", "err", err)
 	}
-	// Assemble and start the faucet light service
-	faucet, err := newFaucet(genesis, *ethPortFlag, enodes, *netFlag, *statsFlag, ks, website.Bytes())
+	// Assemble and start the faucet service
+	faucet, err := newFaucet(genesis, keyGenesis, *ethPortFlag, enodes, *netFlag, *statsFlag, ks, website.Bytes())
 	if err != nil {
 		log.Crit("Failed to start faucet", "err", err)
 	}
@@ -197,7 +205,7 @@ type request struct {
 	Tx      *types.Transaction `json:"tx"`      // Transaction funding the account
 }
 
-// faucet represents a crypto faucet backed by an Ethereum light client.
+// faucet represents a crypto faucet backed by a Cypher full node.
 type faucet struct {
 	config *params.ChainConfig // Chain configurations for signing
 	stack  *node.Node          // Ethereum protocol stack
@@ -219,7 +227,7 @@ type faucet struct {
 	lock sync.RWMutex // Lock protecting the faucet's internals
 }
 
-func newFaucet(genesis *core.Genesis, port int, enodes []*discv5.Node, network uint64, stats string, ks *keystore.KeyStore, index []byte) (*faucet, error) {
+func newFaucet(genesis *core.Genesis, keyGenesis *core.GenesisKey, port int, enodes []*discv5.Node, network uint64, stats string, ks *keystore.KeyStore, index []byte) (*faucet, error) {
 	// Assemble the raw devp2p protocol stack
 	stack, err := node.New(&node.Config{
 		Name:    "cypher",
@@ -238,19 +246,23 @@ func newFaucet(genesis *core.Genesis, port int, enodes []*discv5.Node, network u
 		return nil, err
 	}
 
-	// Assemble the Ethereum light client protocol
+	// Assemble the full node with both genesis blocks
 	cfg := eth.DefaultConfig
-	cfg.SyncMode = downloader.LightSync
+	cfg.SyncMode = downloader.FullSync
+	cfg.GenesisKey = keyGenesis
+	cfg.RnetPort = "0"
 	cfg.NetworkId = network
 	cfg.Genesis = genesis
-	lesBackend, err := les.New(stack, &cfg)
+	backend, err := eth.New(stack, &cfg)
 	if err != nil {
-		return nil, fmt.Errorf("Failed to register the Ethereum service: %w", err)
+		stack.Close()
+		return nil, fmt.Errorf("failed to register the Cypher service: %w", err)
 	}
 
 	// Assemble the ethstats monitoring and reporting service'
 	if stats != "" {
-		if err := ethstats.New(stack, lesBackend.ApiBackend, lesBackend.Engine(), stats); err != nil {
+		if err := ethstats.New(stack, backend.APIBackend, backend.Engine(), stats); err != nil {
+			stack.Close()
 			return nil, err
 		}
 	}
@@ -503,7 +515,7 @@ func (f *faucet) apiHandler(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			// Submit the transaction and mark as funded if successful
-			if err := f.client.SendTransaction(context.Background(), signed, bind.PrivateTxArgs{}); err != nil {
+			if err := f.client.SendTransaction(context.Background(), signed); err != nil {
 				f.lock.Unlock()
 				if err = sendError(conn, err); err != nil {
 					log.Warn("Failed to send transaction transmission error to client", "err", err)

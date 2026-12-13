@@ -60,7 +60,15 @@ func (pm *ProtocolManager) syncTransactions(p *peer) {
 	if len(txs) == 0 {
 		return
 	}
-	// Out of luck, peer is running legacy protocols, drop the txs over
+	if p.version >= eth65 {
+		hashes := make([]common.Hash, min(len(txs), maxQueuedTxAnns))
+		for i, tx := range txs[:len(hashes)] {
+			hashes[i] = tx.Hash()
+		}
+		p.AsyncSendPooledTransactionHashes(hashes)
+		return
+	}
+	// Legacy peers expect the full transactions.
 	select {
 	case pm.txsyncCh <- &txsync{p: p, txs: txs}:
 	case <-pm.quitSync:
@@ -83,9 +91,6 @@ func (pm *ProtocolManager) txsyncLoop64() {
 
 	// send starts a sending a pack of transactions from the sync.
 	send := func(s *txsync) {
-		if s.p.version >= eth65 {
-			panic("initial transaction syncer running on eth/65+")
-		}
 		// Fill pack with transactions up to the target size.
 		size := common.StorageSize(0)
 		pack.p = s.p
@@ -262,6 +267,12 @@ func peerToSyncOp(mode downloader.SyncMode, p *peer) *chainSyncOp {
 }
 
 func (cs *chainSyncer) modeAndLocalHead() (downloader.SyncMode, *big.Int) {
+	// eth/67 removed trie node requests. Without a state provider, replay
+	// from the last executed block, including after an interrupted fast sync.
+	if !cs.pm.downloader.HasStatePeers() {
+		head := cs.pm.blockchain.CurrentBlock()
+		return downloader.FullSync, cs.pm.blockchain.GetTd(head.Hash(), head.NumberU64())
+	}
 	// If we're in fast sync mode, return that directly
 	if atomic.LoadUint32(&cs.pm.fastSync) == 1 {
 		block := cs.pm.blockchain.CurrentFastBlock()
@@ -315,7 +326,7 @@ func (pm *ProtocolManager) doSync(op *chainSyncOp) error {
 		return err
 	}
 	if atomic.LoadUint32(&pm.fastSync) == 1 {
-		log.Info("Fast sync complete, auto disabling")
+		log.Info("Initial sync complete", "mode", op.mode)
 		atomic.StoreUint32(&pm.fastSync, 0)
 	}
 

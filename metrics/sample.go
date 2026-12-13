@@ -35,6 +35,7 @@ type Sample interface {
 //
 // <http://dimacs.rutgers.edu/~graham/pubs/papers/fwddecay.pdf>
 type ExpDecaySample struct {
+	random        func() float64
 	alpha         float64
 	count         int64
 	mutex         sync.Mutex
@@ -50,6 +51,7 @@ func NewExpDecaySample(reservoirSize int, alpha float64) Sample {
 		return NilSample{}
 	}
 	s := &ExpDecaySample{
+		random:        rand.Float64,
 		alpha:         alpha,
 		reservoirSize: reservoirSize,
 		t0:            time.Now(),
@@ -169,7 +171,7 @@ func (s *ExpDecaySample) update(t time.Time, v int64) {
 		s.values.Pop()
 	}
 	s.values.Push(expDecaySample{
-		k: math.Exp(t.Sub(s.t0).Seconds()*s.alpha) / rand.Float64(),
+		k: math.Exp(t.Sub(s.t0).Seconds()*s.alpha) / s.random(),
 		v: v,
 	})
 	if t.After(s.t1) {
@@ -398,6 +400,7 @@ func SampleVariance(values []int64) float64 {
 //
 // <http://www.cs.umd.edu/~samir/498/vitter.pdf>
 type UniformSample struct {
+	random        func(int64) int64
 	count         int64
 	mutex         sync.Mutex
 	reservoirSize int
@@ -411,6 +414,7 @@ func NewUniformSample(reservoirSize int) Sample {
 		return NilSample{}
 	}
 	return &UniformSample{
+		random:        rand.Int63n,
 		reservoirSize: reservoirSize,
 		values:        make([]int64, 0, reservoirSize),
 	}
@@ -511,7 +515,7 @@ func (s *UniformSample) Update(v int64) {
 	if len(s.values) < s.reservoirSize {
 		s.values = append(s.values, v)
 	} else {
-		r := rand.Int63n(s.count)
+		r := s.random(s.count)
 		if r < int64(len(s.values)) {
 			s.values[int(r)] = v
 		}
