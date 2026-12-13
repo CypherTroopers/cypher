@@ -15,9 +15,7 @@ negotiates the highest version shared with each peer on connection. Restart all
 nodes with the updated binary. Keep `--networkid 16166` for this network.
 Old eth/63–64 peers cannot connect to the default configuration.
 
-For compatibility, `--eth.stage 1` enables eth/63–66 and `--eth.stage 2` enables
-eth/64–68. The CLI overrides `[Eth].ProtocolStage` in TOML. Remove an existing
-override or set it to `3` to use the new default.
+
 
 On chain 16166, EIP-2565 and fixed-price transfers start at transaction block
 400000. The EVM then upgrades every 100 transaction blocks through Berlin
