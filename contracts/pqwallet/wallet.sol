@@ -1,68 +1,84 @@
-// SPDX-License-Identifier: LGPL-3.0-or-later
-pragma solidity 0.8.19;
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.30;
 
-uint256 constant ML_DSA44_PUBLIC_KEY_SIZE = 1312;
-
-/// @notice Holds native funds and authorizes calls with an ML-DSA-44 key.
+// A relayer pays gas. The relayer cannot change any signed action. The
+// public key stays off storage and is checked against its immutable hash.
 contract PQWallet {
-    bytes10 private constant DOMAIN = "CPH-PQW-v1";
-    address private constant VERIFIER = address(0xc0de);
-
-    bytes private key;
+    address constant VERIFIER = address(0xc0de);
+    bytes32 constant DOMAIN = keccak256("Colossus-X/PQWallet/ML-DSA-44/v1");
+    bytes32 public immutable keyHash;
     uint256 public nonce;
 
-    constructor(bytes memory publicKey_) payable {
-        require(publicKey_.length == ML_DSA44_PUBLIC_KEY_SIZE, "invalid ML-DSA public key length");
-        key = publicKey_;
+    constructor(bytes32 owner) {
+        require(owner != bytes32(0));
+        keyHash = owner;
     }
 
     receive() external payable {}
 
-    function publicKey() external view returns (bytes memory) {
-        return key;
-    }
-
-    /// @notice Sign the 32-byte result with pure ML-DSA-44 and context "CPH-PQW-v1".
-    function executionDigest(uint256 actionNonce, address to, uint256 value, bytes calldata data)
+    function digest(uint256 sequence, address target, uint256 value, bytes calldata data, uint256 deadline)
         public view returns (bytes32)
     {
-        return keccak256(abi.encodePacked(DOMAIN, block.chainid, address(this), actionNonce, to, value, keccak256(data)));
+        return keccak256(abi.encode(DOMAIN, block.chainid, address(this), keyHash,
+                                    sequence, target, value, keccak256(data), deadline));
     }
 
-    /// @notice Executes the authorized call with this wallet's balance.
-    /// @dev The transaction sender pays protocol gas and may be any relayer.
-    function execute(address to, uint256 value, bytes calldata data, bytes calldata signature)
-        external returns (bytes memory)
-    {
-        require(signature.length == 2420, "invalid ML-DSA signature length");
-        // The native verifier has no EVM bytecode at its reserved address.
-        require(VERIFIER.code.length == 0, "unexpected verifier bytecode");
-        uint256 actionNonce = nonce;
-        bytes32 digest = executionDigest(actionNonce, to, value, data);
-        (bool verified, bytes memory result) = VERIFIER.staticcall(
-            abi.encodePacked(uint8(2), uint8(DOMAIN.length), DOMAIN, key, signature, digest)
-        );
-        require(verified && result.length == 32 && abi.decode(result, (uint256)) == 1, "invalid ML-DSA signature");
-
-        nonce = actionNonce + 1;
-        (bool ok, bytes memory output) = to.call{value: value}(data);
-        require(ok, "wallet target call reverted");
+    function execute(address target, uint256 value, bytes calldata data, uint256 deadline,
+                     bytes calldata publicKey, bytes calldata signature) external returns (bytes memory) {
+        require(target != address(0) && block.timestamp <= deadline, "invalid action");
+        require(publicKey.length == 1312 && signature.length == 2420 &&
+                keccak256(publicKey) == keyHash, "invalid key or signature size");
+        bytes32 action = digest(nonce, target, value, data, deadline);
+        (bool ok, bytes memory answer) = VERIFIER.staticcall(abi.encodePacked(action, publicKey, signature));
+        require(ok && answer.length == 32 && abi.decode(answer, (bool)), "invalid ML-DSA signature");
+        ++nonce;
+        (bool success, bytes memory output) = target.call{value: value}(data);
+        if (!success) {
+            assembly ("memory-safe") { revert(add(output, 32), mload(output)) }
+        }
         return output;
     }
 }
 
-/// @notice Deploys wallets at deterministic CREATE2 addresses.
 contract PQWalletFactory {
-    event WalletDeployed(address indexed wallet);
+    // Consensus reads these two mappings at slots 0 and 1. Never reorder.
+    mapping(address => bytes32) public pqOwner;
+    mapping(address => uint256) public activeAt;
+    event MigrationCommitted(address indexed account, bytes32 keyHash, uint256 activeAt);
 
-    function deploy(bytes calldata publicKey, bytes32 salt) external payable returns (address wallet) {
-        wallet = address(new PQWallet{salt: salt, value: msg.value}(publicKey));
-        emit WalletDeployed(wallet);
+    function migrationDigest(address account, bytes32 keyHash) public view returns (bytes32) {
+        return keccak256(abi.encode(keccak256("Colossus-X/PQMigration/v1"),
+                                    block.chainid, address(this), account, keyHash));
     }
 
-    function computeAddress(bytes calldata publicKey, bytes32 salt) external view returns (address) {
-        require(publicKey.length == ML_DSA44_PUBLIC_KEY_SIZE, "invalid ML-DSA public key length");
-        bytes32 initCodeHash = keccak256(abi.encodePacked(type(PQWallet).creationCode, abi.encode(publicKey)));
-        return address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), salt, initCodeHash)))));
+    // One-way commitment from a direct, undelegated account plus proof of
+    // control of the new key. No custody, balance transfer or admin override.
+    function commitMigration(bytes calldata publicKey, bytes calldata proof) external {
+        require(msg.sender == tx.origin && msg.sender.code.length == 0, "direct account only");
+        require(pqOwner[msg.sender] == bytes32(0), "already committed");
+        require(publicKey.length == 1312 && proof.length == 2420, "bad length");
+        (bool open, bytes memory result) = address(0xc0df).staticcall("");
+        require(open && result.length == 32, "migration closed");
+        uint256 delay = abi.decode(result, (uint256));
+        require(delay > 0 && block.number + delay <= type(uint64).max, "invalid delay");
+        bytes32 owner = keccak256(publicKey);
+        (bool ok, bytes memory answer) = address(0xc0de).staticcall(
+            abi.encodePacked(migrationDigest(msg.sender, owner), publicKey, proof));
+        require(ok && answer.length == 32 && abi.decode(answer, (bool)), "invalid migration proof");
+        pqOwner[msg.sender] = owner;
+        activeAt[msg.sender] = block.number + delay;
+        emit MigrationCommitted(msg.sender, owner, block.number + delay);
+    }
+
+    event Created(address indexed wallet, bytes32 indexed keyHash, bytes32 salt);
+
+    function deploy(bytes32 keyHash, bytes32 salt) external returns (address wallet) {
+        wallet = address(new PQWallet{salt: salt}(keyHash));
+        emit Created(wallet, keyHash, salt);
+    }
+
+    function predict(bytes32 keyHash, bytes32 salt) external view returns (address) {
+        bytes32 initHash = keccak256(abi.encodePacked(type(PQWallet).creationCode, abi.encode(keyHash)));
+        return address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), salt, initHash)))));
     }
 }
